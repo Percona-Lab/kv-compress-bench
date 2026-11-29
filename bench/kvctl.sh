@@ -20,7 +20,7 @@ cmd=${1:?}; store=${2:-}
 
 unit_run() {  # run "$@" as unit kvbsrv pinned to the server CPUs, protected from the OOM killer
   systemd-run --quiet --unit=kvbsrv --collect -p CPUAffinity="${SRV_CPUS//,/ }" -p OOMScoreAdjust=-900 \
-    -p LimitNOFILE=1048576 -p LimitMEMLOCK=infinity "$@"
+    -p LimitNOFILE=1048576 -p LimitMEMLOCK=infinity ${KVB_MEMMAX:+-p MemoryMax=$KVB_MEMMAX} "$@"
 }
 wait_up() {
   for i in $(seq 1 600); do
