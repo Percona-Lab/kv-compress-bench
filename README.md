@@ -90,30 +90,33 @@ kvbench ratio --value-size lognormal:800:0.6 --value-random-pct 10
 Use the same `--keys`, `--value-size`, `--value-random-pct`, `--pool-mb` and `--seed` for `load` and
 `run` (they define the values; `--verify` relies on it).
 
-## Test host
+## Test hosts
 
-Vultr bare metal `vbm-6c-32gb`: Intel Xeon E-2286G (6 cores / 12 threads), 32 GB RAM, 2 x 960 GB Intel
-S4610 SATA SSD; Ubuntu 26.04. Turbo off, performance governor (`host/02-tune-host.sh`). Swap / compressed
-memory modes are set by `host/swapmode.sh`. Note that Lavik is designed for NVMe; this host has SATA SSDs.
+Main host (v2): Vultr bare metal `vbm-6c-32gb-amd`: AMD EPYC 4245P (6 cores / 12 threads), 32 GB RAM (31.4 GB
+visible), 2 x 960 GB Samsung PM9A3 NVMe; Ubuntu 26.04, kernel 7.0. Old host (v1, and the v2 comparison): Vultr
+`vbm-6c-32gb`, Intel Xeon E-2286G, 32 GB RAM, 2 x SATA SSD. Boost/turbo off, performance governor, `irdma` blocked
+(`host/02-tune-host.sh`). Swap / compressed memory modes are set by `host/swapmode.sh`.
 
 ## Results
 
-**Web page: https://percona-lab.github.io/kv-compress-bench/** (interactive charts, generated from `data/` by `tools/build_site.py`).
+**Web page: https://percona-lab.github.io/kv-compress-bench/** (interactive, generated from `data/` by
+`tools/build_site_v2.py`). Full tables and method: **[RESULTS.md](RESULTS.md)** (`tools/build_results_v2.py`).
+The first version of the study is archived at [/v1/](https://percona-lab.github.io/kv-compress-bench/v1/) and
+[reports/v1/RESULTS.md](reports/v1/RESULTS.md).
 
-**[RESULTS.md](RESULTS.md)**: Valkey 9.2 with 40 GB and 64 GB of data on 32 GB of RAM, using zram, zswap and disk
-swap, lz4 and zstd (levels 3, 1, -1), fixed and variable value sizes, client-side compression, and Kvrocks, Lavik and TidesKV. In short:
+Every server ran on the same **6 logical CPUs** (not the whole machine); single-threaded Valkey / Redis use about
+one of them. In short (main host, log-normal value sizes, uniform access):
 
-* Compressing values in the client (lz4/zstd) keeps 64 GB of data in 14.5-18.2 GB of RAM and Valkey at full in-RAM speed; the best option by far
-  when the client can be changed.
-* zram with lz4 is the best option tested: at 40 GB (30% of memory compressed) it costs 27% of throughput with
-  uniform access and 0-8% with skewed access; at 64 GB (2x RAM) Valkey still does 57-96% of its in-RAM throughput,
-  versus 3-86% with disk swap.
-* zstd's better compression ratio does not make up for its higher CPU cost per page at any level tried.
-* zswap performs like zram unless its shrinker (on by default in recent kernels) writes compressed pages back to disk,
-  which at 2x RAM cut zswap-zstd throughput by 70%.
-
-* Kvrocks with lz4 gets more throughput than Valkey + zram on uniform/zipfian access at 4-7x the CPU per operation and higher
-  tail latency; TidesKV is faster still but stalls for 5-10 s at a time; Lavik is limited by SATA SSDs on this host.
+* **Data beyond RAM: client-side compression wins.** Compressing values with lz4/zstd in the client keeps 38 and
+  64 GB of data in RAM; single-threaded Valkey does 273-280k ops/s, the same as uncompressed data in RAM.
+* **Without client changes:** Valkey with io-threads + zram lz4 (38 GB: 524k, 64 GB: 241k ops/s) and Dragonfly with
+  SSD tiering (654k / 511k) are the fastest. Single-threaded Valkey + zram loses 19% (38 GB) and 41% (64 GB) of its
+  in-RAM throughput; zswap with the shrinker off equals zram; disk swap is 3-8x slower.
+* **In RAM (20 GB):** Valkey io-threads 1.10M, Redis io-threads 1.03M, Dragonfly 0.91M, KeyDB 0.65M ops/s.
+* **SSD-first stores:** Lavik 354-403k at any size; Kvrocks with lz4 254-301k (41-47% over its shipped snappy
+  config); Pika and TidesKV stall for seconds under load.
+* **Correctness:** every configuration passed a GET-equals-last-SET check, except Garnet's in-memory mode with
+  variable-size values, which silently dropped keys (with SSD tiering it passes).
 
 ## Running a study
 

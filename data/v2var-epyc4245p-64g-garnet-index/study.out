@@ -1,0 +1,103 @@
++ cp /root/bench/plans/v2var/v2var-epyc4245p-64g-garnet-index.json /root/results/v2var-epyc4245p-64g-garnet-index/plan-1796138315.json
+/root/bench/study.py:31: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+  line = f"{datetime.datetime.utcnow().isoformat(timespec='seconds')}Z {msg}"
+2026-12-01T15:18:35Z group 0: garnet swap=none data={'value_size': 'lognormal:700:0.8:32:8192', 'value_random_pct': 10, 'keys': 57500000}
++ /root/bench/kvctl.sh stop
++ /root/bench/kvctl.sh wipe garnet
++ GARNET_OPTS='--storage-tier --logdir /data/garnet/log -i 1g' /root/host/swapmode.sh none
+swap: 
+zswap: enabled=N compressor=lz4 max_pool_percent=50 shrinker=N
+sysctl: swappiness=60 page-cluster=3 watermark_boost_factor=15000 watermark_scale_factor=10
++ sync; echo 3 > /proc/sys/vm/drop_caches
++ GARNET_OPTS='--storage-tier --logdir /data/garnet/log -i 1g' /root/bench/kvctl.sh start garnet
+garnet up, pid 234459
++ /root/bench/kvctl.sh pid
+2026-12-01T15:19:27Z loaded 57500000 keys in 51s, used_memory=None rss=17962264kB swap=0kB
+2026-12-01T15:19:27Z group 0 round 1: order [3, 2, 1, 5, 4, 0]
++ /root/bench/kvctl.sh pid
+2026-12-01T15:32:35Z settle g0 p3: {'chunks_ops_s': [106126, 148506, 153523, 160672, 167731, 175325, 183256, 192364, 201886, 212656, 224310, 236590, 249632, 264772, 278755, 298632, 323403, 346250, 369943, 399906, 436700, 489235, 534389, 573193, 610428, 613904], 'chunks_disk_write_mb_s': [10.8, 14.5, 14.8, 15.7, 15.9, 16.3, 16.9, 17.3, 17.6, 19.2, 19.2, 20.1, 20.9, 22.0, 22.4, 23.6, 25.5, 26.5, 27.7, 29.1, 31.5, 34.4, 36.6, 38.6, 41.1, 41.0], 'seconds': 787, 'steady': True}
++ /root/bench/kvctl.sh pid
+2026-12-01T15:32:35Z point g0 p3: garnet-tiered|none|57500000|normal:0.5:0.05|closed|r1
+/root/bench/study.py:141: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+  "label": label, "ts": datetime.datetime.utcnow().isoformat(timespec="seconds") + "Z",
++ swapon --noheadings --show=NAME,SIZE,USED,PRIO
+2026-12-01T15:35:05Z SUMMARY 553887 ops/s (get 498508 set 55378)  p50 71.2 p99 601.1 p99.9 944.6 us  client 4.24 us/op  server 10.80 us/op
++ /root/bench/kvctl.sh pid
+2026-12-01T15:44:40Z settle g0 p2: {'chunks_ops_s': [176611, 185588, 198960, 215117, 232778, 254288, 280639, 308735, 338107, 376670, 431832, 488232, 546090, 597572, 645692, 688578, 720507, 747209, 760777], 'chunks_disk_write_mb_s': [17.4, 17.6, 18.5, 19.3, 20.8, 21.8, 23.5, 26.0, 26.5, 29.1, 32.0, 35.5, 37.7, 40.3, 41.5, 43.3, 43.7, 44.4, 44.7], 'seconds': 575, 'steady': True}
++ /root/bench/kvctl.sh pid
+2026-12-01T15:44:40Z point g0 p2: garnet-tiered|none|57500000|hotspot:0.1:0.9|closed|r1
++ swapon --noheadings --show=NAME,SIZE,USED,PRIO
+2026-12-01T15:47:11Z SUMMARY 681502 ops/s (get 613306 set 68196)  p50 51.0 p99 660.5 p99.9 956.9 us  client 4.11 us/op  server 8.78 us/op
++ /root/bench/kvctl.sh pid
+2026-12-01T15:51:13Z settle g0 p1: {'chunks_ops_s': [459897, 530556, 565209, 591142, 610684, 625656, 639249, 649881], 'chunks_disk_write_mb_s': [29.2, 31.4, 32.4, 33.3, 34.1, 34.3, 35.1, 35.2], 'seconds': 242, 'steady': True}
++ /root/bench/kvctl.sh pid
+2026-12-01T15:51:13Z point g0 p1: garnet-tiered|none|57500000|zipfian:0.99|closed|r1
++ swapon --noheadings --show=NAME,SIZE,USED,PRIO
+2026-12-01T15:53:43Z SUMMARY 671709 ops/s (get 604567 set 67142)  p50 43.3 p99 670.7 p99.9 994.3 us  client 4.16 us/op  server 8.91 us/op
++ /root/bench/kvctl.sh pid
+2026-12-01T15:54:44Z settle g0 p5: {'chunks_ops_s': [50000, 50000], 'chunks_disk_write_mb_s': [2.2, 3.0], 'seconds': 61, 'steady': True}
++ /root/bench/kvctl.sh pid
+2026-12-01T15:54:44Z point g0 p5: garnet-tiered|none|57500000|zipfian:0.99|rate50000|r1
++ swapon --noheadings --show=NAME,SIZE,USED,PRIO
+2026-12-01T16:00:14Z SUMMARY 50000 ops/s (get 45001 set 4999)  p50 13.9 p99 235.1 p99.9 300.3 us  client 6.27 us/op  server 43.74 us/op  target 50000 met=true
++ /root/bench/kvctl.sh pid
+2026-12-01T16:01:15Z settle g0 p4: {'chunks_ops_s': [50000, 50000], 'chunks_disk_write_mb_s': [5.0, 5.1], 'seconds': 61, 'steady': True}
++ /root/bench/kvctl.sh pid
+2026-12-01T16:01:15Z point g0 p4: garnet-tiered|none|57500000|uniform|rate50000|r1
++ swapon --noheadings --show=NAME,SIZE,USED,PRIO
+2026-12-01T16:06:45Z SUMMARY 50000 ops/s (get 45003 set 4997)  p50 157.4 p99 339.2 p99.9 2682.9 us  client 6.57 us/op  server 100.01 us/op  target 50000 met=true
++ /root/bench/kvctl.sh pid
+2026-12-01T16:08:46Z settle g0 p0: {'chunks_ops_s': [93279, 99429, 110423, 110874], 'chunks_disk_write_mb_s': [8.7, 9.8, 10.6, 10.8], 'seconds': 121, 'steady': True}
++ /root/bench/kvctl.sh pid
+2026-12-01T16:08:46Z point g0 p0: garnet-tiered|none|57500000|uniform|closed|r1
++ swapon --noheadings --show=NAME,SIZE,USED,PRIO
+2026-12-01T16:11:17Z SUMMARY 112040 ops/s (get 100849 set 11192)  p50 666.1 p99 963.6 p99.9 1678.3 us  client 4.56 us/op  server 53.03 us/op
+2026-12-01T16:11:17Z group 0 round 2: order [3, 0, 2, 5, 4, 1]
++ /root/bench/kvctl.sh pid
+2026-12-01T16:26:25Z settle g0 p3: {'chunks_ops_s': [114385, 122954, 127016, 131453, 141431, 146449, 151736, 157360, 163906, 176797, 183862, 191912, 207076, 216772, 234273, 246149, 258618, 271978, 286287, 301106, 327018, 346127, 369323, 403314, 442963, 484922, 504695, 541308, 556916, 553956], 'chunks_disk_write_mb_s': [10.7, 11.3, 11.7, 12.6, 12.4, 13.5, 12.9, 14.2, 14.0, 15.2, 15.9, 16.2, 17.1, 18.2, 19.1, 19.3, 20.7, 20.8, 22.0, 22.6, 24.1, 25.2, 26.9, 28.8, 30.8, 33.1, 33.6, 36.6, 37.5, 37.0], 'seconds': 909, 'steady': True}
++ /root/bench/kvctl.sh pid
+2026-12-01T16:26:25Z point g0 p3: garnet-tiered|none|57500000|normal:0.5:0.05|closed|r2
++ swapon --noheadings --show=NAME,SIZE,USED,PRIO
+2026-12-01T16:28:55Z SUMMARY 510075 ops/s (get 459066 set 51008)  p50 86.1 p99 585.2 p99.9 994.8 us  client 4.31 us/op  server 11.70 us/op
++ /root/bench/kvctl.sh pid
+2026-12-01T16:30:26Z settle g0 p0: {'chunks_ops_s': [183253, 175785, 174621], 'chunks_disk_write_mb_s': [17.6, 16.3, 16.4], 'seconds': 91, 'steady': True}
++ /root/bench/kvctl.sh pid
+2026-12-01T16:30:26Z point g0 p0: garnet-tiered|none|57500000|uniform|closed|r2
++ swapon --noheadings --show=NAME,SIZE,USED,PRIO
+2026-12-01T16:32:57Z SUMMARY 180081 ops/s (get 162059 set 18022)  p50 410.6 p99 852.0 p99.9 1415.2 us  client 4.43 us/op  server 33.16 us/op
++ /root/bench/kvctl.sh pid
+2026-12-01T16:43:02Z settle g0 p2: {'chunks_ops_s': [154602, 164438, 176020, 188944, 204184, 220512, 239273, 261490, 286751, 314970, 349144, 398153, 455179, 512394, 567312, 618951, 668862, 699373, 724127, 738047], 'chunks_disk_write_mb_s': [14.6, 15.7, 15.7, 17.6, 18.0, 19.0, 20.4, 21.3, 23.2, 24.7, 26.5, 29.6, 32.7, 35.4, 38.2, 39.7, 42.3, 42.6, 43.3, 43.6], 'seconds': 606, 'steady': True}
++ /root/bench/kvctl.sh pid
+2026-12-01T16:43:02Z point g0 p2: garnet-tiered|none|57500000|hotspot:0.1:0.9|closed|r2
++ swapon --noheadings --show=NAME,SIZE,USED,PRIO
+2026-12-01T16:45:33Z SUMMARY 677554 ops/s (get 609818 set 67736)  p50 52.4 p99 661.0 p99.9 962.0 us  client 4.10 us/op  server 8.83 us/op
++ /root/bench/kvctl.sh pid
+2026-12-01T16:46:33Z settle g0 p5: {'chunks_ops_s': [50000, 50000], 'chunks_disk_write_mb_s': [3.4, 3.4], 'seconds': 61, 'steady': True}
++ /root/bench/kvctl.sh pid
+2026-12-01T16:46:33Z point g0 p5: garnet-tiered|none|57500000|zipfian:0.99|rate50000|r2
++ swapon --noheadings --show=NAME,SIZE,USED,PRIO
+2026-12-01T16:52:03Z SUMMARY 50000 ops/s (get 45000 set 5000)  p50 15.1 p99 250.6 p99.9 482.0 us  client 6.38 us/op  server 53.62 us/op  target 50000 met=true
++ /root/bench/kvctl.sh pid
+2026-12-01T16:53:04Z settle g0 p4: {'chunks_ops_s': [50000, 50000], 'chunks_disk_write_mb_s': [4.5, 4.8], 'seconds': 61, 'steady': True}
++ /root/bench/kvctl.sh pid
+2026-12-01T16:53:04Z point g0 p4: garnet-tiered|none|57500000|uniform|rate50000|r2
++ swapon --noheadings --show=NAME,SIZE,USED,PRIO
+2026-12-01T16:58:34Z SUMMARY 50000 ops/s (get 44998 set 5002)  p50 156.4 p99 336.1 p99.9 2580.5 us  client 6.54 us/op  server 99.24 us/op  target 50000 met=true
++ /root/bench/kvctl.sh pid
+2026-12-01T17:02:37Z settle g0 p1: {'chunks_ops_s': [265463, 278178, 311669, 321980, 330807, 338010, 360106, 367189], 'chunks_disk_write_mb_s': [15.9, 15.7, 18.1, 18.1, 18.5, 18.7, 20.2, 20.3], 'seconds': 242, 'steady': True}
++ /root/bench/kvctl.sh pid
+2026-12-01T17:02:37Z point g0 p1: garnet-tiered|none|57500000|zipfian:0.99|closed|r2
++ swapon --noheadings --show=NAME,SIZE,USED,PRIO
+2026-12-01T17:05:07Z SUMMARY 401976 ops/s (get 361763 set 40213)  p50 154.4 p99 497.2 p99.9 786.9 us  client 4.49 us/op  server 14.81 us/op
++ /root/bench/kvctl.sh pid
+2026-12-01T17:05:07Z check g0: garnet-tiered|none|57500000|uniform|closed|check
+/root/bench/study.py:166: DeprecationWarning: datetime.datetime.utcnow() is deprecated and scheduled for removal in a future version. Use timezone-aware objects to represent datetimes in UTC: datetime.datetime.now(datetime.UTC).
+  "label": label, "ts": datetime.datetime.utcnow().isoformat(timespec="seconds") + "Z", "exit": r.returncode,
+2026-12-01T17:07:17Z CHECK: 1833919 GETs checked against the last SET, 0 mismatches; 11507959 first reads learned (warm-up: 12125 ok, 0 mismatches) (exit 0)
++ /root/bench/kvctl.sh stop
++ /root/bench/kvctl.sh stop
++ /root/host/swapmode.sh none
+swap: 
+zswap: enabled=N compressor=lz4 max_pool_percent=50 shrinker=N
+sysctl: swappiness=60 page-cluster=3 watermark_boost_factor=15000 watermark_scale_factor=10
+2026-12-01T17:07:18Z STUDY-DONE

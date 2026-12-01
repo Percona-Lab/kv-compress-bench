@@ -1,264 +1,340 @@
-# Results: Valkey with zram, zswap and disk swap
+# Results: Redis-compatible stores with data in and beyond RAM (v2)
 
-> **AI disclosure.** This study was designed, run and analyzed with an AI assistant (Claude). Results were
-> spot-checked by a person, but not every number and explanation has been verified in detail, and they may
-> contain mistakes. Raw data is in [`data/`](data/) and the tables below are generated from it by
-> [`tools/report.py`](tools/report.py). Please open an issue if you find a problem.
+> **AI disclosure.** This benchmark was designed, run and analyzed with an AI assistant (Claude). Results were
+> spot-checked by a person, but not every number and explanation has been verified in detail, and they may contain
+> mistakes. All code and raw data are in this repository; the tables below are generated from [`data/`](data/) by
+> [`tools/report_v2.py`](tools/report_v2.py). Please open an issue if you find a problem.
 
-Valkey 9.2.0 (single main thread, default `io-threads 1`) with more data than RAM, on a 6-core Xeon E-2286G with
-32 GB RAM (31 GB usable) and SATA SSDs, Ubuntu 26.04, kernel 7.0. Valkey keeps everything in memory; when it does not
-fit, the kernel swaps pages out: to compressed RAM (zram, or zswap in front of a swap file) or to the SSD (disk swap).
+This is the second version of the study. The first version (older host, first protocol, single-threaded Valkey only)
+is archived in [reports/v1/RESULTS.md](reports/v1/RESULTS.md) and on the web at
+[/v1/](https://percona-lab.github.io/kv-compress-bench/v1/). The interactive version of this report is at
+**https://percona-lab.github.io/kv-compress-bench/**.
 
-> **Rerun in progress** on newer hardware (AMD EPYC 4245P, NVMe) with a revised protocol. This version is archived as
-> [reports/v1/RESULTS.md](reports/v1/RESULTS.md) and on the web at [/v1/](https://percona-lab.github.io/kv-compress-bench/v1/).
+## What each server was allowed to use
 
-## Summary
+Every result below was measured with these limits. **No server had the whole machine.**
 
-* **Compressing values in the client beats every kernel option.** With lz4 or zstd applied by the client before SET, 40 GB of data
-  takes 9.5-11.8 GB in Valkey and 64 GB takes 14.5-18.2 GB, so it all fits in RAM and Valkey runs as fast as with uncompressed data in RAM,
-  at 1-5 µs more client CPU per operation. See [client-side compression](#client-side-compression-instead-of-kernel-compression).
-  The rest of this summary is about what to do when the client cannot be changed.
-* **zram with lz4 is the best choice in every test.** With 40 GB of data on 31 GB of RAM (~30% of Valkey's memory
-  compressed) it costs 27% of throughput with uniform key access, 5-8% with skewed access and ~0% with a tight
-  hot set; at a fixed 50k ops/s p99 latency rises from 57 µs to 70-99 µs. At 64 GB (2x RAM) it still delivers
-  57-96% of in-RAM throughput (uniform to normal), versus 3-86% for disk swap.
-* **zstd is slower than lz4 at every level we tried (3, 1, -1).** It compresses Valkey's pages ~7.5-8.4x vs 4.6x
-  for lz4, which keeps 4-5 GB more of Valkey resident at 64 GB, but that cuts page faults only ~10% while each
-  fault costs roughly twice as much CPU. Level -1 is the best zstd level here.
-* **zswap equals zram, unless its shrinker is on.** On this kernel `zswap.shrinker_enabled` defaults to `Y`, which
-  writes compressed pages back to the disk swap file under memory pressure even when the pool has room. For a
-  cache, those pages are still read, so they become disk reads: at 64 GB zswap-zstd dropped to 16k ops/s (54k with
-  the shrinker off) and zswap-lz4 to 65k (82k off; zram 84k). See [the zswap shrinker](#the-zswap-shrinker).
-* **Disk swap stalls Valkey.** Its single thread waits for each page read: 11k ops/s with uniform access at 40 GB
-  and 5k at 64 GB, versus 107k / 84k with zram-lz4. It cannot hold 50k ops/s with uniform access at either size.
-* **Stores that keep data on SSD:** Kvrocks with lz4 gets more throughput than Valkey with zram on uniform and zipfian access but
-  uses 4-7x more CPU per operation and has higher tail latency; TidesKV is faster still but stalls for 5-10 s at a time;
-  Lavik is limited by this host's SATA SSDs. See [Kvrocks, Lavik and TidesKV](#kvrocks-lavik-and-tideskv).
-* **Variable value sizes (0-2000 B) use 14% less memory than fixed 1 KiB values** (jemalloc puts 1 KiB + header
-  in the 1280-byte size class) and, at the same memory size, cause ~25% fewer page faults per operation than
-  fixed values (likely because pages full of small values are hotter and stay resident; not verified).
-  Fragmentation stayed at 1.02 with 10% of operations rewriting values at new random sizes.
+| Resource | Limit |
+|---|---|
+| Server CPUs | 6 logical CPUs (3 cores + their hyperthreads, CPUs 1-3,7-9) for every server, pinned |
+| Client CPUs | 6 logical CPUs (CPUs 0,4,5,6,10,11), shared with the OS; kvbench, 6 threads x 12 connections, one request in flight per connection (pipelined points: 8) |
+| RAM | the whole host: 31.4 GB visible on the main host, 32.1 GB on the old host; no per-server memory limit |
+| Disk | the host's second drive (data, swap file, tiered storage) |
+| Network | loopback TCP (client and server on the same host) |
 
-## Method
+Threads per server inside its 6 CPUs:
 
-* `kvbench` (this repository): 90% GET / 10% SET, integer keys, values 1 KiB with 10% random characters
-  (lz4 ~3.8x, zstd ~7.3x on 4 KiB pages of bare values; Valkey's pages compress better, see the memory table).
-  4 client threads x 16 connections, one request in flight per connection.
-* Workloads: full load (closed loop) with uniform, zipfian 0.99, hotspot (90% of operations on 10% of keys) and
-  normal (sd 5% of the key space) key access; fixed 50k ops/s (open loop, latency measured from the scheduled send
-  time) with uniform and zipfian access.
-* Each store / swap mode / data set is loaded once; before every workload point the runner drives that key
-  distribution at full load until two 30 s chunks are within 2% (max 10 min, 30 min for disk swap), then runs 60 s
-  warm-up + 120 s measured. Every run uses a fresh random request stream.
-* Server on CPUs 1-3,7-9, client on 4,5,10,11 (OS on 0,6); turbo off, performance governor. The client needs about
-  as much CPU per operation as the server (loopback TCP: the sender also does the receiver's network work).
-  Results where the client threads were >90% busy are flagged in the data (none in the tables below).
-* Run-to-run noise (in-RAM baseline, two runs): ~1% for throughput and p99, ~±15 µs for p99.9 at 50k ops/s.
-  Each configuration was run once.
-* This CPU (Coffee Lake) runs with PTI/IBRS/MDS mitigations, so syscalls are expensive; absolute numbers will be
-  higher on newer hardware.
+| Server | Threads doing the work |
+|---|---|
+| Valkey 9.2 / Redis 8.12, "1 thread" (their default) | **1 main thread** executes commands and does all network I/O: these use about 1 of the 6 CPUs |
+| Valkey 9.2 / Redis 8.12, "io-threads 6" | 1 main thread executes commands, I/O spread over 6 threads |
+| KeyDB 6.3.4 | 4 server threads (`--server-threads 4`, calibrated: 6 gave the same) |
+| Dragonfly 2.1 | 6 proactor threads |
+| Garnet 2.2.14 | .NET thread pool |
+| Kvrocks 2.17, TidesKV 0.1 | 6 workers |
+| Pika 4.0.4 | 4 network threads + 6 worker threads (calibrated) |
+| Lavik 0.3.2 | 6 shards pinned to the 6 CPUs |
+
+Thread counts for the multi-threaded Valkey, Redis, KeyDB and Pika were chosen by a calibration run on each host
+([bench/plans/v2/THREADS.md](bench/plans/v2/THREADS.md)).
+
+## Hosts
+
+| | Main host | Old host |
+|---|---|---|
+| Machine | Vultr bare metal `vbm-6c-32gb-amd` | Vultr bare metal `vbm-6c-32gb` |
+| CPU | AMD EPYC 4245P (Zen 5), 6 cores / 12 threads, boost off (3.9 GHz) | Intel Xeon E-2286G, 6 cores / 12 threads, turbo off (4.0 GHz) |
+| RAM | 32 GB installed, 31.4 GB visible (512 MiB integrated-GPU frame buffer and ~180 MiB other firmware reserved by the BIOS) | 32 GB installed, 32.1 GB visible |
+| Disks | 2 x 960 GB Samsung PM9A3 NVMe | 2 x 960 GB Intel S4610 SATA SSD |
+| OS | Ubuntu 26.04, kernel 7.0 | same |
+| Notes | the Intel RDMA driver (`irdma`, loaded for the network card) reserved 5.6 GB of RAM and is blocked | CPU security mitigations (PTI, IBRS, MDS buffer clearing) make every system call expensive |
+
+Because the main host has 0.7 GB less RAM, its middle data size is **38 GB** instead of 40 GB, so that both hosts
+have similar headroom (see [the memory cliff](#memory-headroom-cliff)).
+
+## Data and workloads
+
+* Keys: integers as decimal strings. Values: **log-normal sizes** (median 700 B, mean ~960 B, 32 B to 8 KiB) and,
+  as a comparison, **fixed 1 KiB**; both with 10% random characters (lz4 ~3.7x, zstd ~7.2x on 4 KiB pages).
+* Data sizes as Valkey memory: **20 GB** (fits in RAM), **38 GB** (40 GB on the old host: just over RAM),
+  **64 GB** (2x RAM). Key counts per size are set so that Valkey's memory matches across value-size distributions.
+* 90% GET / 10% SET. Workloads: full load with uniform, zipfian 0.99, hotspot (90% of operations on 10% of keys)
+  and normal (sd 5% of the key space) access; uniform with 8 requests in flight per connection ("pipelined", 20 GB
+  only); and a fixed 50,000 ops/s with uniform and zipfian access (latency measured from the scheduled send time).
+
+## Protocol (v2)
+
+* Each store / configuration / data set is loaded once and then measured in **two rounds, each with the workloads
+  in a different (seeded random) order**.
+* Before every point the workload runs **at its own rate** until two 30-second chunks agree within 2% on throughput
+  and within 25% (or 5 MB/s) on disk writes, so background flushing and compaction have settled (max 10 min, 30 min
+  for disk-backed stores; points that never settled are counted in the data).
+* Measured: 30 s warm-up + 120 s (full load) or 300 s (50k ops/s) per point and round.
+* After the two rounds a **correctness point**: 2 minutes of uniform access where every GET is compared with the
+  version of the last SET sent for that key (each key owned by one connection; missing keys count as failures).
+  It ran for every configuration on the main host except the fixed-size 20 GB set.
 
 ### Settings that are not defaults
 
 | Component | Setting |
 |---|---|
-| Valkey 9.2.0 | `--save ""`, `--appendonly no` (no persistence), `--protected-mode no` (loopback only); everything else default (`io-threads 1`, no `maxmemory`) |
-| Host | `vm.overcommit_memory=1`, turbo off, performance governor, conntrack skipped for loopback |
-| disk swap | 64 GB (96 GB for the 64 GB data set) swap file on the second SSD, swappiness 60, other sysctls default |
-| zram | one zram device 64 GB (96 GB for the 64 GB data set), no disk swap, swappiness 180, `page-cluster 0`, `watermark_boost_factor 0`, `watermark_scale_factor 125`; zstd level via `algorithm_params` (default 3) |
-| zswap | `zsmalloc`, `max_pool_percent 50`, swap file as for disk swap, swappiness 100, same three sysctls as zram; `shrinker_enabled` kernel default `Y` unless marked "shrinker off" |
+| Valkey, Redis, KeyDB | no persistence (`--save ""`, `--appendonly no`), `--protected-mode no` (loopback only); io-threads / server-threads as above |
+| Dragonfly | `--proactor_threads 6`, `--dbfilename ""` (no snapshots); tiered: `--tiered_prefix=/data/dragonfly/tier` |
+| Garnet | in memory: `-m 24g` (log memory); tiered: `--storage-tier --logdir /data/garnet/log`, and `-i 1g` for 57.5M keys |
+| Kvrocks | shipped `kvrocks.conf` (snappy from LSM level 2, 4 GB block cache) with `workers 6`; variant `rocksdb.compression lz4` |
+| Pika | shipped `pika.conf` with `thread-num 4`, `thread-pool-size 6` |
+| Lavik | `--threads 6 --pin-workers`, 300 GB data file |
+| TidesKV | `workers 6`, **`sync-mode none`** (its default `interval` committed at about the disk's sync rate here, ~650 SET/s); `none` acknowledges a write before it leaves process memory |
+| zram | one device, swappiness 180, `page-cluster 0`, `watermark_boost_factor 0`, `watermark_scale_factor 125`; zstd level via `algorithm_params` |
+| zswap | `zsmalloc`, `max_pool_percent 50`, swap file on the data SSD, swappiness 100, same three sysctls as zram; `shrinker_enabled` kernel default `Y` unless marked "shrinker off" |
+| disk swap | swap file on the data SSD, swappiness 60 |
+| client-side compression | kvbench `--client-compress lz4` / `zstd:3`: each value compressed before SET, decompressed after GET; disk swap as overflow (never used) |
+| Host | `vm.overcommit_memory=1`, performance governor, turbo/boost off, conntrack skipped for loopback, `irdma` blocked |
 
-`host/swapmode.sh` sets each mode; every result line in `data/` records the swap, zswap and sysctl state.
+## Summary
 
-## The zswap shrinker
+Main host (AMD EPYC 4245P, NVMe), log-normal value sizes unless noted. Throughput at full load, uniform access,
+mean of two rounds. All servers ran on the same 6 logical CPUs (see the limits above).
 
-zswap is a compressed cache in front of a normal swap device: pages being swapped out are compressed into a RAM pool
-instead of being written to disk, and read back from the pool without disk I/O. Pages leave the pool for the swap
-device only by **writeback**.
-
-* **Shrinker off** (`/sys/module/zswap/parameters/shrinker_enabled = N`): writeback happens only when the pool
-  reaches `max_pool_percent` of RAM. Until then everything stays compressed in RAM and zswap behaves like zram, with
-  the disk as overflow. In our 64 GB runs the pool held 5-10 GB of a ~15.5 GB limit, so nothing was written back.
-* **Shrinker on** (`Y`, the default on this kernel): the pool is registered with the kernel's memory reclaim, like
-  other caches. Whenever memory is tight, the kernel asks zswap to shrink, and zswap writes its coldest compressed
-  pages to the swap device even though the pool is far from its limit. The goal is to give the RAM to hot
-  uncompressed pages, which works when swapped-out memory is really idle.
-
-For a cache like Valkey the "cold" pages are still read, just less often (with uniform access, every key is equally
-likely), and memory stays tight for as long as the data set exceeds RAM, so the shrinker keeps running and those
-pages turn into synchronous disk reads in Valkey's single thread. At 64 GB, during the load the shrinker wrote back
-~4.3k pages/s with lz4 and ~18.5k pages/s with zstd (slower compression keeps the system under pressure longer; our
-best explanation, not confirmed); with zstd ~25% of page faults were then served from disk. At 40 GB it wrote back
-fewer than 100 pages/s and made no difference. zram has no such mechanism (it only writes to a backing device if
-one is configured and writeback is triggered).
-
-For caches whose data set exceeds RAM, use zram or set `zswap.shrinker_enabled=0`.
+* **Data beyond RAM: compressing values in the client beats every server-side option.** With lz4 or zstd applied by
+  the client before SET, 38 GB and 64 GB of values fit in RAM: single-threaded Valkey does 273-280k ops/s with
+  p99.9 of 46-48 µs at 50k ops/s, the same as with the data uncompressed in RAM (265k). The cost moves to the
+  client (+1 to +5 µs of CPU per operation). Values become opaque to the server (no APPEND, GETRANGE, INCR on them).
+* **Without changing the client, the fastest options beyond RAM are Valkey with io-threads plus zram (lz4), and
+  Dragonfly with SSD tiering.** At 38 GB: Valkey io-threads + zram 524k uniform and 0.96-1.10M with a hot set;
+  tiered Dragonfly 654k uniform and 0.76-0.81M with a hot set. At 64 GB (2x RAM): Valkey io-threads + zram 241k
+  uniform and 0.48-0.62M with a hot set, tiered Dragonfly 511k and 0.74-0.76M. Their p99.9 at 50k ops/s is
+  0.2-3 ms. Garnet with SSD tiering keeps all data and is fast with skewed access (0.69-0.76M at 38 GB,
+  0.54-0.68M at 64 GB) but slow with uniform access (189k and 146k).
+* **Single-threaded Valkey with zram lz4, or with zswap with the shrinker off, loses 19% of its in-RAM throughput at
+  38 GB and 41% at 64 GB** with uniform access (216k and 156k vs 265k), much less with a hot set, with p99.9 of
+  0.1-0.7 ms at 50k ops/s. zram and zswap (shrinker off) are equivalent; zstd -1 is slower than lz4. Disk swap is
+  3-8x slower than zram with uniform access and cannot hold 50k ops/s at 64 GB.
+* **With data in RAM (20 GB) the multi-threaded servers are close at one request per connection:** Valkey
+  io-threads 1.10M, Redis io-threads 1.03M, Dragonfly 0.91M, KeyDB 0.65M ops/s. Single-threaded Valkey and Redis
+  do 265-268k with the least CPU per operation (3.7-3.8 µs). With 8 requests in flight per connection, Redis
+  io-threads (1.92M) and Dragonfly (2.00M) lead; Garnet led with fixed-size values (4.30M) but its in-memory mode
+  lost keys with variable sizes (see the notes).
+* **Stores that keep data on SSD:** Lavik reads every GET from NVMe and does 354-403k ops/s regardless of data size,
+  with p99.9 of 0.25-0.37 ms at 50k ops/s. Kvrocks with lz4 does 254-301k, 41-47% more than its shipped
+  configuration (snappy). Pika and TidesKV are fast with a hot set but stall for seconds under load.
+* **Correctness:** every configuration checked on the main host passed (every GET equal to the last SET sent),
+  except Garnet's in-memory mode with variable-size values, which silently dropped keys. TidesKV's fixed-size 38 GB
+  check could not run because the server had been OOM-killed.
+* **Value sizes matter:** the variable-size runs exposed Garnet's data loss, changed memory per key, and changed
+  per-value compression ratios (client-side zstd 4.9x vs 4.2x for fixed 1 KiB). Fixed-size results are kept as a
+  comparison.
+* **Hardware:** the EPYC host is 1.8-2.7x faster than the 2019 Xeon for the same configurations (5.5x for Lavik,
+  NVMe vs SATA), mostly because system calls are much cheaper without the Xeon's security mitigations.
 
 ## Tables
 
-Values are throughput in ops/s with page faults per operation in parentheses (each fault = one page read back from
-swap: decompressed for zram/zswap, read from the SSD for disk swap), or p99 / p99.9 latency in µs at 50k ops/s;
-"missed" = the 50k ops/s target was not reached (achieved rate in parentheses).
+### Log-normal value sizes (median 700 B, mean ~960 B, 32 B - 8 KiB)
 
-### 40 GB (30M keys x 1 KiB, 31 GB RAM): throughput at full load (ops/s) (page faults per op)
+#### 20 GB of data (fits in RAM), new host
 
-In RAM = 15M keys (20 GB), no swap. Kernel defaults for zswap (shrinker on).
+Throughput in ops/s at full load (mean of two rounds); † = the client used >90% of its CPUs, so the number is a lower bound. Stall s = measured seconds (all workloads, both rounds) in which a request waited >100 ms. Check = correctness point: every GET compared with the last SET sent for that key.
 
-| workload | in RAM | zram lz4 | zram zstd 3 | zram zstd 1 | zram zstd -1 | zswap lz4 | zswap zstd 3 | disk swap |
+| Configuration | Threads | Uniform | Zipfian | Pipelined (8) | Uniform @ 50k ops/s: p99, p99.9 (round 1 / round 2) | Server CPU µs/op | Stall s | Check |
 |---|---|---|---|---|---|---|---|---|
-| uniform | 147.2k | 107.2k (0.385) | 90.5k (0.340) | 88.3k (0.339) | 94.4k (0.346) | 107.0k (0.384) | 90.2k (0.338) | 11.3k (0.268) |
-| zipfian 0.99 | 150.2k | 138.5k (0.072) | 131.4k (0.067) | 131.8k (0.063) | 133.1k (0.065) | 137.9k (0.071) | 130.4k (0.065) | 38.2k (0.062) |
-| hotspot 10%/90% | 147.1k | 140.4k (0.043) | 135.7k (0.038) | 135.5k (0.038) | 135.5k (0.039) | 138.5k (0.043) | 134.8k (0.038) | 63.1k (0.030) |
-| normal (sd 5%) | 146.9k | 146.7k (0.007) | 145.2k (0.005) | 144.2k (0.007) | 143.5k (0.007) | 145.1k (0.007) | 144.2k (0.006) | 133.0k (0.002) |
+| Valkey 9.2, 1 thread | 1 main thread | 265k | 282k | 1.02M | 31 µs, 52 µs / 31 µs, 51 µs | 3.8 | 0 | pass |
+| Valkey 9.2, io-threads 6 | main + 5 I/O threads | 1.10M | 1.17M | 1.51M | 32 µs, 91 µs / 31 µs, 76 µs | 5.4 | 0 | pass |
+| Redis 8.12, 1 thread | 1 main thread | 268k | 286k | 1.04M | 31 µs, 45 µs / 31 µs, 46 µs | 3.7 | 0 | pass |
+| Redis 8.12, io-threads 6 | main + 5 I/O threads | 1.03M | 1.06M | 1.92M | 29 µs, 65 µs / 29 µs, 63 µs | 4.8 | 0 | pass |
+| KeyDB 6.3.4 | 4 server threads | 649k | 759k | 784k | 34 µs, 64 µs / 33 µs, 75 µs | 6.2 | 0 | pass |
+| Dragonfly 2.1 | 6 proactor threads | 914k | 946k | 2.00M | 26 µs, 30 µs / 26 µs, 91 µs | 6.5 | 0 | pass |
+| Garnet 2.2.14 (in memory) | .NET thread pool | invalid | invalid | invalid | invalid | 5.5 | 0 | FAIL (59,021,690 of 116,563,422) |
+| Garnet 2.2.14, tiered to SSD | .NET thread pool | 374k | 666k | 383k | 242 µs, 354 µs / 247 µs, 361 µs | 16.0 | 0 | pass |
+| Kvrocks 2.17, lz4 | 6 workers | 290k | 454k | 360k | 54 µs, 70 µs / 72 µs, 97 µs | 20.5 | 0 | pass |
+| Kvrocks 2.17 (shipped config) | 6 workers | 205k | 386k | 241k | 83 µs, 220 µs / 93 µs, 163 µs | 29.1 | 0 | pass |
+| Pika 4.0.4 | 4 network + 6 worker threads | 327k | 516k | 424k | 48 µs, 68 µs / 55 µs, 130 µs | 17.4 | 4 | pass |
+| Lavik 0.3.2 | 6 shards | 384k | 464k | 391k | 159 µs, 279 µs / 163 µs, 298 µs | 15.0 | 0 | pass |
+| TidesKV 0.1, sync none | 6 workers | 448k | 590k | 578k | 38 µs, 189.3 ms / 34 µs, 112.7 ms | 12.9 | 42 | pass |
 
-### 40 GB (30M keys x 1 KiB, 31 GB RAM): latency at a fixed 50k ops/s, p99 / p99.9 (µs)
+#### 38 GB of data, new host (31.4 GB RAM)
 
-| workload | in RAM | zram lz4 | zram zstd 3 | zram zstd 1 | zram zstd -1 | zswap lz4 | zswap zstd 3 | disk swap |
+| Configuration | Uniform | Zipfian | Hotspot | Normal | Uniform @ 50k ops/s: p99, p99.9 (round 1 / round 2) | Stall s | Check |
+|---|---|---|---|---|---|---|---|
+| Valkey + client-side lz4 | 276k | 290k | 281k | 280k | 30 µs, 47 µs / 31 µs, 48 µs | 0 | pass |
+| Valkey + client-side zstd 3 | 280k | 297k | 288k | 285k | 30 µs, 46 µs / 30 µs, 46 µs | 0 | pass |
+| Valkey io-threads 6 + zram lz4 | 524k | 964k | 956k | 1.10M | 45 µs, 1.2 ms / 46 µs, 227 µs | 0 | pass |
+| Valkey + zram lz4 | 216k | 266k | 258k | 265k | 42 µs, 132 µs / 44 µs, 222 µs | 0 | pass |
+| Valkey + zswap lz4, shrinker off | 214k | 264k | 259k | 265k | 43 µs, 124 µs / 43 µs, 132 µs | 0 | pass |
+| Valkey + disk swap | 72k | 194k | 203k | 259k | 129.4 ms, 206.7 ms / 866 µs, 3.0 ms | 75 | pass |
+| Dragonfly 2.1, tiered to SSD | 654k | 796k | 763k | 805k | 172 µs, 404 µs / 272 µs, 2.9 ms | 0 | pass |
+| Garnet 2.2.14, tiered to SSD | 189k | 686k | 761k | 448k | 316 µs, 2.5 ms / 318 µs, 1.5 ms | 0 | pass |
+| Kvrocks 2.17, lz4 | 270k | 426k | 308k | 327k | 63 µs, 124 µs / 65 µs, 84 µs | 0 | pass |
+| Pika 4.0.4 | 197k | 416k | 426k | 491k | 183 µs, 2.1 ms / 161 µs, 1.8 ms | 53 | pass |
+| Lavik 0.3.2 | 354k | 469k | 385k | 383k | 157 µs, 257 µs / 159 µs, 287 µs | 0 | pass |
+| TidesKV 0.1, sync none | 341k | 510k | 408k | 532k | 35 µs, 43 µs / 224 µs, 770.7 ms | 33 | pass |
+
+#### 64 GB of data, new host (31.4 GB RAM)
+
+| Configuration | Uniform | Zipfian | Hotspot | Normal | Uniform @ 50k ops/s: p99, p99.9 (round 1 / round 2) | Stall s | Check |
+|---|---|---|---|---|---|---|---|
+| Valkey + client-side lz4 | 273k | 288k | 281k | 278k | 31 µs, 48 µs / 30 µs, 47 µs | 0 | pass |
+| Valkey + client-side zstd 3 | 275k | 292k | 284k | 282k | 30 µs, 46 µs / 31 µs, 46 µs | 0 | pass |
+| Valkey io-threads 6 + zram lz4 | 241k | 619k | 481k | 571k | 125 µs, 2.9 ms / 120 µs, 2.8 ms | 0 | pass |
+| Valkey + zram lz4 | 156k | 234k | 234k | 231k | 64 µs, 285 µs / 66 µs, 337 µs | 0 | pass |
+| Valkey + zswap lz4, shrinker off | 151k | 229k | 233k | 223k | 64 µs, 223 µs / 66 µs, 684 µs | 0 | pass |
+| Valkey + disk swap | 26k | 93k | 125k | 243k | missed | 600 | pass |
+| Dragonfly 2.1, tiered to SSD | 511k | 757k | 758k | 735k | 248 µs, 502 µs / 222 µs, 379 µs | 0 | pass |
+| Garnet 2.2.14, tiered to SSD | 146k | 537k | 680k | 532k | 339 µs, 2.7 ms / 336 µs, 2.6 ms | 0 | pass |
+| Kvrocks 2.17, lz4 | 254k | 398k | 271k | 297k | 60 µs, 118 µs / 68 µs, 156 µs | 0 | pass |
+| Pika 4.0.4 | 129k | 379k | 423k | 370k | 424 µs, 1.2 ms / 191 µs, 486 µs | 1 | pass |
+| Lavik 0.3.2 | 399k | 471k | 388k | 393k | 156 µs, 256 µs / 158 µs, 274 µs | 0 | pass |
+| TidesKV 0.1, sync none | 229k | 543k | 423k | 491k | 109 µs, 597.2 ms / 120 µs, 51.6 ms | 37 | pass |
+
+### Fixed 1 KiB values
+
+#### 20 GB of data (fits in RAM), new host
+
+| Configuration | Threads | Uniform | Zipfian | Pipelined (8) | Uniform @ 50k ops/s: p99, p99.9 (round 1 / round 2) | Server CPU µs/op | Stall s | Check |
 |---|---|---|---|---|---|---|---|---|
-| uniform @ 50k ops/s | 57 / 83 | 99 / 205 | 109 / 212 | 113 / 245 | 111 / 268 | 87 / 204 | 112 / 199 | missed (16.7k) |
-| zipfian @ 50k ops/s | 56 / 84 | 70 / 110 | 80 / 115 | 79 / 114 | 76 / 114 | 68 / 119 | 82 / 117 | 158728 / 259785 |
+| Valkey 9.2, 1 thread | 1 main thread | 269k | 287k | 1.04M | 30 µs, 48 µs / 30 µs, 44 µs | 3.7 | 0 | - |
+| Valkey 9.2, io-threads 6 | main + 5 I/O threads | 1.12M | 1.20M | 1.55M | 30 µs, 75 µs / 30 µs, 91 µs | 5.3 | 0 | - |
+| Redis 8.12, 1 thread | 1 main thread | 273k | 294k | 1.01M | 31 µs, 45 µs / 31 µs, 46 µs | 3.7 | 0 | - |
+| Redis 8.12, io-threads 6 | main + 5 I/O threads | 1.04M | 1.06M | 1.97M | 29 µs, 64 µs / 28 µs, 62 µs | 4.8 | 0 | - |
+| KeyDB 6.3.4 | 4 server threads | 647k | 774k | 787k | 33 µs, 85 µs / 32 µs, 83 µs | 6.2 | 0 | - |
+| Dragonfly 2.1 | 6 proactor threads | 924k | 964k | 2.11M | 26 µs, 187 µs / 26 µs, 212 µs | 6.5 | 0 | - |
+| Garnet 2.2.14 (in memory) | .NET thread pool | 1.08M | 1.11M | 4.30M | 23 µs, 26 µs / 23 µs, 25 µs | 5.5 | 0 | - |
+| Kvrocks 2.17, lz4 | 6 workers | 301k | 471k | 379k | 58 µs, 73 µs / 64 µs, 81 µs | 19.8 | 0 | - |
+| Kvrocks 2.17 (shipped config) | 6 workers | 212k | 399k | 248k | 78 µs, 101 µs / 87 µs, 122 µs | 28.1 | 0 | - |
+| Pika 4.0.4 | 4 network + 6 worker threads | 328k | 528k | 423k | 116 µs, 172 µs / 46 µs, 57 µs | 16.2 | 0 | - |
+| Lavik 0.3.2 | 6 shards | 383k | 472k | 384k | 156 µs, 260 µs / 156 µs, 246 µs | 15.0 | 0 | - |
+| TidesKV 0.1, sync none | 6 workers | 420k | 575k | 536k | 543.7 ms, 1.9 s | 11.5 | 41 | - |
 
-### 64 GB (48M keys x 1 KiB, 2x RAM): throughput at full load (ops/s) (page faults per op)
+#### 38 GB of data, new host
 
-Disk swap at a fixed rate: latency capped at the 60 s histogram limit when the target is missed.
-
-| workload | in RAM | zram lz4 | zram zstd 3 | zram zstd 1 | zram zstd -1 | zswap lz4 | zswap lz4, shrinker off | zswap zstd 3 | zswap zstd 3, shrinker off | disk swap |
-|---|---|---|---|---|---|---|---|---|---|---|
-| uniform | 147.2k | 83.7k (0.869) | 58.6k (0.763) | 62.4k (0.768) | 73.5k (0.779) | 65.4k (0.874) | 81.7k (0.875) | 16.0k (0.748) | 54.2k (0.765) | 4.9k (0.661) |
-| zipfian 0.99 | 150.2k | 126.0k (0.193) | 112.8k (0.164) | 116.0k (0.159) | 120.1k (0.165) | 119.2k (0.194) | 124.7k (0.196) | 48.7k (0.181) | 113.2k (0.163) | 15.7k (0.186) |
-| hotspot 10%/90% | 147.1k | 133.2k (0.099) | 124.9k (0.086) | 126.0k (0.086) | 128.4k (0.088) | 131.7k (0.099) | 133.1k (0.101) | 91.6k (0.085) | 123.0k (0.087) | 35.1k (0.070) |
-| normal (sd 5%) | 146.9k | 140.6k (0.028) | 140.3k (0.016) | 141.0k (0.018) | 141.7k (0.016) | 139.9k (0.028) | 141.1k (0.028) | 135.9k (0.019) | 139.3k (0.019) | 127.0k (0.003) |
-
-### 64 GB (48M keys x 1 KiB, 2x RAM): latency at a fixed 50k ops/s, p99 / p99.9 (µs)
-
-| workload | in RAM | zram lz4 | zram zstd 3 | zram zstd 1 | zram zstd -1 | zswap lz4 | zswap lz4, shrinker off | zswap zstd 3 | zswap zstd 3, shrinker off | disk swap |
-|---|---|---|---|---|---|---|---|---|---|---|
-| uniform @ 50k ops/s | 57 / 83 | 103 / 242 | 165 / 313 | 179 / 318 | 124 / 415 | 263 / 463 | 103 / 253 | missed (35.4k) | 537 / 1649 | missed (6.6k) |
-| zipfian @ 50k ops/s | 56 / 84 | 76 / 141 | 98 / 148 | 100 / 146 | 84 / 139 | 98 / 318 | 75 / 136 | 657 / 1143 | 100 / 142 | missed (25.0k) |
-
-### Where Valkey's memory is (uniform, full load, end of run)
-
-| data | mode | Valkey used_memory GB | resident GB | swapped GB | compression ratio |
-|---|---|---|---|---|---|
-| 40 GB | zram lz4 | 39.9 | 27.8 | 11.7 | 4.6x |
-| 40 GB | zram zstd 3 | 39.9 | 29.3 | 10.1 | 8.1x |
-| 40 GB | zram zstd 1 | 39.9 | 29.2 | 10.3 | 8.4x |
-| 40 GB | zram zstd -1 | 39.9 | 28.7 | 10.7 | 7.5x |
-| 40 GB | zswap lz4 | 39.9 | 27.8 | 11.6 | 4.4x |
-| 40 GB | zswap zstd 3 | 39.9 | 29.1 | 10.3 | 7.9x |
-| 64 GB | zram lz4 | 63.6 | 20.9 | 41.8 | 4.6x |
-| 64 GB | zram zstd 3 | 63.6 | 25.1 | 37.6 | 8.1x |
-| 64 GB | zram zstd 1 | 63.6 | 25.4 | 37.3 | 8.4x |
-| 64 GB | zram zstd -1 | 63.6 | 25.0 | 37.7 | 7.5x |
-| 64 GB | zswap lz4 | 63.6 | 20.4 | 42.3 | 4.4x |
-| 64 GB | zswap lz4, shrinker off | 63.6 | 20.5 | 42.2 | 4.5x |
-| 64 GB | zswap zstd 3 | 63.6 | 25.6 | 37.1 | 7.8x |
-| 64 GB | zswap zstd 3, shrinker off | 63.6 | 25.6 | 37.1 | 7.8x |
-
-### Fixed 1 KiB vs variable 0-2000 B values (ops/s (faults/op), or p99 / p99.9 µs)
-
-| mode | workload | fixed, 30M keys (39.9 GB) | variable, 35M keys (39.9 GB) | variable, 30M keys (34.3 GB) |
-|---|---|---|---|---|
-| zram lz4 | uniform | 107.2k (0.385) | 112.7k (0.287) | 126.9k (0.135) |
-| zram lz4 | zipfian 0.99 | 138.5k (0.072) | 138.5k (0.052) | 144.6k (0.024) |
-| zram lz4 | uniform @ 50k ops/s | 99 / 205 | 85 / 176 | 73 / 128 |
-| zram zstd 3 | uniform | 90.5k (0.340) | 93.4k (0.264) | 118.2k (0.109) |
-| zram zstd 3 | zipfian 0.99 | 131.4k (0.067) | 135.0k (0.046) | 141.5k (0.020) |
-| zram zstd 3 | uniform @ 50k ops/s | 109 / 212 | 101 / 179 | 86 / 130 |
-| zswap lz4 | uniform | 107.0k (0.384) | 113.3k (0.288) | 126.7k (0.130) |
-| zswap lz4 | zipfian 0.99 | 137.9k (0.071) | 139.6k (0.052) | 143.6k (0.022) |
-| zswap lz4 | uniform @ 50k ops/s | 87 / 204 | 86 / 180 | 74 / 126 |
-| zswap zstd 3 | uniform | 90.2k (0.338) | 85.4k (0.258) | 118.0k (0.112) |
-| zswap zstd 3 | zipfian 0.99 | 130.4k (0.065) | 130.0k (0.042) | 142.0k (0.020) |
-| zswap zstd 3 | uniform @ 50k ops/s | 112 / 199 | 207 / 374 | 86 / 130 |
-| disk swap | uniform | 11.3k (0.268) | 15.4k (0.220) | 35.6k (0.079) |
-| disk swap | zipfian 0.99 | 38.2k (0.062) | 55.2k (0.045) | 103.5k (0.014) |
-| disk swap | uniform @ 50k ops/s | missed (16.7k) | missed (25.0k) | 244842 / 346030 |
-
-
-### Data that is superseded or less certain
-
-* `data/valkey-swap-r1` (first 40 GB run) is superseded: it had no settle phase (several skewed points, especially
-  disk swap, were measured before throughput was steady) and every run reused the same request stream.
-* Disk swap, 40 GB, normal access: throughput was still creeping up (settle 119k, measured 133k); treat as a lower bound.
-* zswap zstd 3 at 64 GB with the shrinker off, uniform @ 50k ops/s (p99 537 µs vs 165 µs for zram zstd 3) and the
-  variable-length 35M-key zswap zstd uniform @ 50k ops/s point (207 µs) are single outliers not yet explained.
-
-## Client-side compression instead of kernel compression
-
-The application compresses each value before SET and decompresses it after GET (`kvbench --client-compress`); Valkey stores the
-compressed bytes. Disk swap was enabled only as overflow and was never used. Same data sets and workloads as above.
-
-| Data | Mode | Valkey memory after load | Uniform (ops/s) | Zipfian (ops/s) | Uniform @ 50k p99 / p99.9 | Client CPU µs/op | Server CPU µs/op |
+| Configuration | Uniform | Zipfian | Hotspot | Normal | Uniform @ 50k ops/s: p99, p99.9 (round 1 / round 2) | Stall s | Check |
 |---|---|---|---|---|---|---|---|
-| - | in RAM, uncompressed (15M keys) | 20.1 GB | 147.2k | 150.2k | 57 / 83 µs | 11.1 | 6.8 |
-| 40 GB | zram lz4 | 39.9 GB (11.7 GB swapped) | 107.2k | 138.5k | 99 / 205 µs | 11.5 | 9.3 |
-| 40 GB | client lz4 | 11.8 GB | 150.6k | 153.3k | 57 / 66 µs | 12.1 | 6.6 |
-| 40 GB | client zstd -1 | 11.1 GB | 153.4k | 156.1k | 58 / 65 µs | 14.5 | 6.5 |
-| 40 GB | client zstd 3 | 9.5 GB | 155.6k | 157.5k | 59 / 65 µs | 16.0 | 6.4 |
-| 64 GB | zram lz4 | 63.6 GB (41.8 GB swapped) | 83.7k | 126.0k | 103 / 242 µs | 11.7 | 12.0 |
-| 64 GB | client lz4 | 18.2 GB | 150.1k | 153.0k | 58 / 70 µs | 12.1 | 6.7 |
-| 64 GB | client zstd -1 | 17.0 GB | 153.6k | 156.1k | 59 / 80 µs | 14.4 | 6.5 |
-| 64 GB | client zstd 3 | 14.5 GB | 155.8k | 157.9k | 59 / 78 µs | 15.9 | 6.4 |
+| Valkey + client-side lz4 | 279k | 294k | 285k | 283k | 30 µs, 46 µs / 30 µs, 46 µs | 0 | pass |
+| Valkey + client-side zstd 3 | 280k | 297k | 285k | 286k | 30 µs, 46 µs / 30 µs, 50 µs | 0 | pass |
+| Valkey io-threads 6 + zram lz4 | 427k | 922k | 928k | 1.11M | 46 µs, 250 µs / 46 µs, 223 µs | 0 | pass |
+| Valkey + zram lz4 | 198k | 264k | 258k | 268k | 44 µs, 765 µs / 50 µs, 1.4 ms | 0 | pass |
+| Valkey + zswap lz4, shrinker off | 197k | 263k | 259k | 267k | 45 µs, 195 µs / 46 µs, 144 µs | 0 | pass |
+| Valkey + zswap lz4 (default shrinker) | 190k | 265k | 258k | 267k | 49 µs, 1.8 ms / 48 µs, 237 µs | 0 | pass |
+| Valkey + zram zstd -1 | 182k | 259k | 254k | 267k | 53 µs, 142 µs / 55 µs, 148 µs | 0 | pass |
+| Valkey + disk swap | 49k | 176k | 178k | 260k | 38.9 ms, 74.1 ms / 37.5 ms, 70.5 ms | 16 | pass |
+| Dragonfly 2.1, tiered to SSD | 709k | 803k | 779k | 775k | 203 µs, 434 µs / 250 µs, 2.9 ms | 0 | pass |
+| Garnet 2.2.14, tiered to SSD | 242k | 752k | 874k | 534k | 273 µs, 913 µs / 272 µs, 701 µs | 0 | pass |
+| Kvrocks 2.17, lz4 | 280k | 442k | 329k | 345k | 62 µs, 81 µs / 53 µs, 69 µs | 0 | pass |
+| Kvrocks 2.17 (shipped config) | 192k | 360k | 250k | 269k | 78 µs, 114 µs / 81 µs, 137 µs | 0 | pass |
+| Pika 4.0.4 | 174k | 432k | 439k | 513k | 112 µs, 172 µs / 127 µs, 245 µs | 18 | pass |
+| Lavik 0.3.2 | 390k | 452k | 383k | 376k | 157 µs, 319 µs / 174 µs, 370 µs | 0 | pass |
+| TidesKV 0.1, sync none | 208k | 344k | 400k | 456k | 210 µs, 19.2 ms | 37 | not run (server down) |
 
-* All data fits in RAM once compressed, so throughput and latency match (and slightly beat, by 2-6%) the uncompressed in-RAM run:
-  Valkey moves ~300 bytes per value instead of 1 KiB. The cost moves to the client: +1.0 µs per operation with lz4, +3.4 µs with
-  zstd -1, +4.9 µs with zstd 3.
-* Compressing values one at a time gives a lower ratio than the kernel gets on 4 KiB pages: 3.2x with lz4 (zram on Valkey's pages
-  4.6x), 3.9x with zstd -1 (7.5x), 4.2x with zstd 3 (8.1x). It still wins because all data is compressed and stays in RAM, instead
-  of only the overflow being compressed and paged back in on access.
-* Not measured here: values become opaque to the server (no APPEND, GETRANGE, INCR on them), every client must use the same codec,
-  and small or already-compressed values gain little.
+#### 64 GB of data, new host
 
-## Kvrocks, Lavik and TidesKV
-
-The same data sets (30M / 48M keys x 1 KiB, 10% random) on stores that keep data on SSD and use RAM as a cache, each on the
-same 6 server CPUs, no swap. Versions: Kvrocks 2.17.0, Lavik 0.3.2 (release binary), TidesKV 0.1.0 (commit `c598261`).
-
-* **Kvrocks with lz4** compresses its files enough that they stay in the page cache even at 64 GB (SSD reads 0-3 MB/s), so it is
-  CPU-bound, not I/O-bound. It gets more throughput than Valkey with zram on uniform (+8% at 40 GB, +36% at 64 GB) and zipfian access,
-  but uses 4-7x more server CPU per operation (spread over its threads; Valkey uses one) and has higher tail latency (p99.9 at
-  50k ops/s with uniform access 0.6-0.9 ms vs 0.2 ms). With hot spots Valkey with zram is faster. lz4 is better than both the shipped
-  configuration (snappy from LSM level 2) and zstd on every workload; Kvrocks's tail latency varied a lot between the two 40 GB runs.
-* **Lavik** reads every GET from the SSD and is capped at 69-79k ops/s by this host's SATA SSDs (~350 MB/s of reads), with p99
-  latency of tens of milliseconds at 50k ops/s. It is designed for NVMe; this host does not show it at its best.
-* **TidesKV** is the fastest store between stalls (217k ops/s uniform at 40 GB with p99 0.3 ms; 130-198k at 64 GB) with 26-40 µs
-  of CPU per operation. In about half the runs it **stalls for 5-10 seconds**: throughput falls to 1-13% of normal for all requests,
-  disk writes stop, then the backlog clears in a burst with a write burst of 240-310 MB/s. "Stall seconds" counts the measured seconds
-  in which a request waited more than 100 ms. TidesKV ran with `sync-mode none`: its default `interval` mode committed at about
-  the disk's sync rate here (~650 SET/s on this host; on a scratch VM 0.9k SET/s vs 9k with `none`, single connection), and
-  `none` acknowledges a write before it leaves process memory, which is weaker durability than Kvrocks's default (WAL written,
-  not fsynced). Why `interval` commits that slowly is not understood: in the source it does not fsync the WAL per commit.
-* **Valkey with zram had no stalls in any run.**
-
-Non-default settings: Kvrocks starts from its shipped `kvrocks.conf` with bind/port/dir/log-dir and `workers 6` changed (variants
-set `rocksdb.compression lz4|zstd`); TidesKV defaults with bind/port/dir, `workers 6`, `sync-mode none` (variant `compression zstd`);
-Lavik defaults with `--threads 6 --pin-workers --cpus 1,2,3,7,8,9` and a 300 GB data file. The 40 GB Kvrocks lz4 / zstd and Lavik
-results are from a rerun (`data/stores-r1-rerun40`): the first run overlapped other work on the benchmark host.
-
-### Stores, 40 GB: throughput at full load (ops/s), latency at 50k ops/s, CPU, stalls
-
-| workload | Valkey + zram lz4 | Kvrocks shipped (snappy) | Kvrocks lz4 | Kvrocks zstd | Lavik | TidesKV lz4, sync none | TidesKV zstd, sync none |
+| Configuration | Uniform | Zipfian | Hotspot | Normal | Uniform @ 50k ops/s: p99, p99.9 (round 1 / round 2) | Stall s | Check |
 |---|---|---|---|---|---|---|---|
-| uniform | 107.2k | 91.7k | 115.5k | 87.7k | 75.6k | 217.4k | 165.1k |
-| zipfian 0.99 | 138.5k | 146.5k | 158.9k | 128.2k | 77.6k | 230.0k | 148.3k |
-| hotspot 10%/90% | 140.4k | 104.9k | 125.5k | 87.3k | 69.4k | 162.6k | 177.7k |
-| normal (sd 5%) | 146.7k | 116.2k | 133.9k | 111.5k | 74.2k | 201.9k | 176.7k |
-| uniform @ 50k ops/s p99 / p99.9 µs | 99 / 205 | 579 / 2820 | 201 / 556 | 2206 / 8139 | 98763 / 251527 | 7801405 / 8640266 | 131 / 155 |
-| zipfian @ 50k ops/s p99 / p99.9 µs | 70 / 110 | 186 / 295 | 167 / 207 | 191 / 450 | 42631 / 104268 | 104 / 119 | 142 / 177 |
-| server CPU µs/op (uniform) | 9.3 | 64.9 | 51.5 | 68.0 | 50.8 | 27.5 | 35.3 |
-| stall seconds, all 6 points | 0 | 0 | 0 | 0 | 17 | 29 | 4 |
+| Valkey + client-side lz4 | 276k | 292k | 283k | 282k | 30 µs, 46 µs / 30 µs, 46 µs | 0 | pass |
+| Valkey + client-side zstd 3 | 280k | 297k | 286k | 284k | 30 µs, 46 µs / 30 µs, 46 µs | 0 | pass |
+| Valkey io-threads 6 + zram lz4 | 218k | 600k | 596k | 622k | 938 µs, 3.5 ms / 123 µs, 2.8 ms | 0 | pass |
+| Valkey + zram lz4 | 150k | 235k | 241k | 237k | 65 µs, 547 µs / 64 µs, 472 µs | 0 | pass |
+| Valkey + zswap lz4, shrinker off | 144k | 228k | 235k | 243k | 65 µs, 1.2 ms / 68 µs, 280 µs | 0 | pass |
+| Valkey + zswap lz4 (default shrinker) | 137k | 211k | 231k | 239k | 352 µs, 46.3 ms / 112 µs, 712 µs | 2 | pass |
+| Valkey + zram zstd -1 | 125k | 222k | 235k | 254k | 85 µs, 1.2 ms / 78 µs, 264 µs | 0 | pass |
+| Valkey + disk swap | 19k | 71k | 107k | 244k | missed | 600 | pass |
+| Dragonfly 2.1, tiered to SSD | 546k | 786k | 763k | 768k | 291 µs, 2.3 ms / 295 µs, 1.7 ms | 0 | pass |
+| Garnet 2.2.14, tiered to SSD | 177k | 550k | 819k | 515k | 307 µs, 1.3 ms / 307 µs, 1.5 ms | 0 | pass |
+| Kvrocks 2.17, lz4 | 263k | 411k | 291k | 308k | 97 µs, 195 µs / 70 µs, 140 µs | 0 | pass |
+| Kvrocks 2.17 (shipped config) | 179k | 330k | 196k | 225k | 89 µs, 144 µs / 96 µs, 167 µs | 0 | pass |
+| Pika 4.0.4 | 125k | 405k | 437k | 443k | 299 µs, 866 µs / 173 µs, 441 µs | 4 | pass |
+| Lavik 0.3.2 | 403k | 474k | 396k | 388k | 156 µs, 264 µs / 158 µs, 271 µs | 0 | pass |
+| TidesKV 0.1, sync none | 110k | 287k | 258k | 320k | 244 µs, 1.5 ms / 14.5 s, 15.3 s | 84 | pass |
 
-### Stores, 64 GB: throughput at full load (ops/s), latency at 50k ops/s, CPU, stalls
+### Old host (Xeon E-2286G, SATA SSD), fixed 1 KiB values
 
-| workload | Valkey + zram lz4 | Kvrocks shipped (snappy) | Kvrocks lz4 | Kvrocks zstd | Lavik | TidesKV lz4, sync none | TidesKV zstd, sync none |
+#### 20 GB of data, old host
+
+| Configuration | Threads | Uniform | Zipfian | Pipelined (8) | Uniform @ 50k ops/s: p99, p99.9 (round 1 / round 2) | Server CPU µs/op | Stall s | Check |
+|---|---|---|---|---|---|---|---|---|
+| Valkey 9.2, 1 thread | 1 main thread | 148k | 151k | 600k | 71 µs, 114 µs / 71 µs, 95 µs | 6.8 | 0 | - |
+| Valkey 9.2, io-threads 6 | main + 5 I/O threads | 480k | 475k † | 814k | 67 µs, 196 µs / 66 µs, 196 µs | 12.5 | 0 | - |
+| Redis 8.12, 1 thread | 1 main thread | 148k | 152k | 609k | 71 µs, 125 µs / 71 µs, 124 µs | 6.8 | 0 | - |
+| Redis 8.12, io-threads 6 | main + 5 I/O threads | 414k | 419k | 1.14M | 146 µs, 199 µs / 146 µs, 181 µs | 12.2 | 0 | - |
+| KeyDB 6.3.4 | 4 server threads | 355k | 378k | 656k | 116 µs, 206 µs / 88 µs, 173 µs | 11.5 | 0 | - |
+| Dragonfly 2.1 | 6 proactor threads | 373k | 374k | 1.13M | 91 µs, 204 µs / 83 µs, 117 µs | 16.1 | 0 | - |
+| Garnet 2.2.14 (in memory) | .NET thread pool | 403k | 403k | 2.13M | 90 µs, 126 µs / 90 µs, 126 µs | 14.9 | 0 | - |
+| Kvrocks 2.17, lz4 | 6 workers | 124k | 172k | 178k | 218 µs, 388 µs / 196 µs, 659 µs | 48.1 | 0 | - |
+| Kvrocks 2.17 (shipped config) | 6 workers | 100k | 161k | 134k | 404 µs, 1.9 ms / 332 µs, 1.5 ms | 59.8 | 0 | - |
+| Pika 4.0.4 | 4 network + 6 worker threads | 149k | 194k | 240k | 148 µs, 206 µs / 167 µs, 243 µs | 38.4 | 2 | - |
+| Lavik 0.3.2 | 6 shards | 70k | 72k | 70k | 39.2 ms, 82.1 ms / 109.1 ms, 211.3 ms | 48.3 | 150 | - |
+| TidesKV 0.1, sync none | 6 workers | 188k | 230k | 285k | 5.4 s, 7.2 s / 2.3 s, 4.2 s | 29.6 | 71 | - |
+
+#### 40 GB of data, old host (32.1 GB RAM)
+
+| Configuration | Uniform | Zipfian | Hotspot | Normal | Uniform @ 50k ops/s: p99, p99.9 (round 1 / round 2) | Stall s | Check |
 |---|---|---|---|---|---|---|---|
-| uniform | 83.7k | 88.2k | 114.1k | 86.1k | 76.8k | 129.7k | 141.7k |
-| zipfian 0.99 | 126.0k | 137.9k | 157.9k | 120.6k | 79.2k | 188.9k | 187.1k |
-| hotspot 10%/90% | 133.2k | 95.5k | 115.8k | 77.7k | 75.3k | 176.1k | 129.6k |
-| normal (sd 5%) | 140.6k | 105.6k | 125.4k | 93.9k | 75.9k | 198.1k | 156.8k |
-| uniform @ 50k ops/s p99 / p99.9 µs | 103 / 242 | 1870 / 7029 | 191 / 906 | 2142 / 8921 | 10691 / 50725 | 89784 / 386924 | 236 / 1709 |
-| zipfian @ 50k ops/s p99 / p99.9 µs | 76 / 141 | 230 / 567 | 166 / 210 | 200 / 3043 | 35226 / 67371 | 390 / 58884 | 3837788 / 4605346 |
-| server CPU µs/op (uniform) | 11.9 | 67.5 | 52.2 | 69.3 | 50.7 | 32.8 | 39.8 |
-| stall seconds, all 6 points | 0 | 0 | 0 | 0 | 1 | 11 | 27 |
+| Valkey + client-side lz4 | 151k | 154k | 152k | 151k | 70 µs, 93 µs / 70 µs, 90 µs | 0 | - |
+| Valkey + client-side zstd 3 | 150k | 152k | 150k | 151k | 72 µs, 109 µs / 71 µs, 94 µs | 0 | - |
+| Valkey io-threads 6 + zram lz4 | 191k | 369k | 384k | 467k | 87 µs, 222 µs / 86 µs, 212 µs | 0 | - |
+| Valkey + zram lz4 | 103k | 137k | 139k | 146k | 122 µs, 197 µs / 122 µs, 223 µs | 0 | - |
+| Valkey + zswap lz4, shrinker off | 103k | 137k | 138k | 145k | 110 µs, 170 µs / 110 µs, 206 µs | 0 | - |
+| Valkey + zswap lz4 (default shrinker) | 102k | 137k | 139k | 146k | 125 µs, 183 µs / 106 µs, 217 µs | 0 | - |
+| Valkey + zram zstd -1 | 93k | 134k | 135k | 144k | 126 µs, 206 µs / 122 µs, 227 µs | 0 | - |
+| Valkey + disk swap | 12k | 47k | 68k | 135k | missed | 675 | - |
+| Dragonfly 2.1, tiered to SSD | 189k | 294k | 297k | 317k | 474 µs, 1.9 ms / 839 µs, 2.5 ms | 0 | - |
+| Garnet 2.2.14, tiered to SSD | 101k | 272k | 305k | 309k | 2.9 ms, 43.8 ms / 2.9 ms, 44.2 ms | 0 | pass |
+| Kvrocks 2.17, lz4 | 117k | 166k | 125k | 134k | 229 µs, 1.3 ms / 222 µs, 1.2 ms | 0 | - |
+| Kvrocks 2.17 (shipped config) | 91k | 151k | 105k | 117k | 634 µs, 3.7 ms / 884 µs, 4.0 ms | 0 | - |
+| Pika 4.0.4 | 79k | 155k | 155k | 192k | 6.1 s, 6.9 s / 5.3 s, 5.9 s | 242 | - |
+| Lavik 0.3.2 | 75k | 79k | 68k | 73k | 7.1 ms, 46.6 ms / 48.4 ms, 109.6 ms | 37 | - |
+| TidesKV 0.1, sync none | 160k | 228k | 159k | 168k | 140 µs, 158 µs / 126 µs, 148 µs | 56 | - |
 
+#### 64 GB of data, old host (32.1 GB RAM)
+
+| Configuration | Uniform | Zipfian | Hotspot | Normal | Uniform @ 50k ops/s: p99, p99.9 (round 1 / round 2) | Stall s | Check |
+|---|---|---|---|---|---|---|---|
+| Valkey + client-side lz4 | 151k | 153k | 151k | 151k | 71 µs, 110 µs / 70 µs, 94 µs | 0 | - |
+| Valkey + client-side zstd 3 | 151k | 153k | 151k | 152k | 70 µs, 99 µs / 70 µs, 99 µs | 0 | - |
+| Valkey io-threads 6 + zram lz4 | 121k | 284k | 333k | 380k | 109 µs, 1.2 ms / 103 µs, 337 µs | 0 | - |
+| Valkey + zram lz4 | 83k | 125k | 132k | 137k | 128 µs, 258 µs / 165 µs, 315 µs | 0 | - |
+| Valkey + zswap lz4, shrinker off | 81k | 123k | 131k | 135k | 140 µs, 293 µs / 140 µs, 315 µs | 0 | - |
+| Valkey + zswap lz4 (default shrinker) | 72k | 122k | 131k | 137k | 431 µs, 759 µs / 288 µs, 647 µs | 0 | - |
+| Valkey + zram zstd -1 | 70k | 120k | 129k | 142k | 162 µs, 458 µs / 227 µs, 1.5 ms | 0 | - |
+| Valkey + disk swap | 5k | 18k | 37k | 122k | missed | 1210 | - |
+| Dragonfly 2.1, tiered to SSD | 106k | 265k | 293k | 290k | 1.8 ms, 2.9 ms / 1.7 ms, 2.9 ms | 0 | - |
+| Garnet 2.2.14, tiered to SSD | 70k | 213k | 274k | 150k | 28.3 ms, 77.1 ms / 23.3 ms, 66.6 ms | 78 | - |
+| Kvrocks 2.17, lz4 | 109k | 155k | 117k | 126k | 231 µs, 2.0 ms / 211 µs, 1.3 ms | 22 | - |
+| Kvrocks 2.17 (shipped config) | 88k | 138k | 92k | 104k | 1.1 ms, 27.6 ms / 1.1 ms, 6.1 ms | 1 | - |
+| Pika 4.0.4 | 57k | 147k | 135k | 143k | 12.4 s, 13.4 s / 10.0 s, 10.5 s | 283 | - |
+| Lavik 0.3.2 | 71k | 77k | 71k | 75k | 3.4 ms, 6.5 ms / 73.2 ms, 148.9 ms | 71 | - |
+| TidesKV 0.1, sync none | 74k | 154k | 167k | 184k | 2.1 s, 3.3 s / 10.1 ms, 163.8 ms | 66 | - |
+
+
+
+## Notes
+
+### Garnet in-memory mode loses keys with variable-size values
+
+Garnet keeps values in an append-only log; `-m` sets how much of it stays in memory. With fixed-size values, a SET
+overwrites the record in place and the log grows slowly. With variable sizes, most SETs append a new record, the
+log fills its memory and, without `--storage-tier`, the oldest pages are dropped: in the 20 GB log-normal run
+3-34% of GETs returned "not found" for keys that were loaded and never deleted, and the correctness point failed
+(59M of 117M GETs). These results are marked invalid; with `--storage-tier` Garnet keeps all data. Garnet's
+default hash index (`-i 128m`) also overflowed at 57.5M keys (`MallocFixedPageSize<HashBucket> is full`); `-i 1g`
+fixed it.
+
+### TidesKV stalls and memory growth
+
+TidesKV (pre-1.0) is fast between stalls but stops serving for seconds at a time. Two problems were reported to
+its authors: requests left unread in socket buffers while all workers wait in `epoll_wait`
+([larderkv#2](https://github.com/EvgeniyPatlan/larderkv/issues/2)), and 2-4 s full stalls with 6-12 GB memory
+jumps during compaction (value-log index), which eventually got it OOM-killed in the fixed-size 38 GB run
+([larderkv#3](https://github.com/EvgeniyPatlan/larderkv/issues/3)). Correctness checks found no wrong data.
+
+### Memory headroom cliff
+
+With data just over RAM, a few hundred MB decide the tail latency. With 40 GB on the main host (0.7 GB less RAM
+than the old host) free memory sat at 0.2 GB instead of 0.6-1.2 GB, the kernel reclaimed memory inside Valkey's
+page faults, and p99.9 at 50k ops/s rose from 0.2 ms to 1-2 ms with zram and to seconds with zswap (whose default
+shrinker also started writing to the SSD). At 38 GB the stalls disappeared. At 2x RAM (64 GB) the kernel settles
+into a balance with more headroom and the effect does not appear. Data: `data/aborted-v2-epyc4245p-40g-partial`.
+
+### The zswap shrinker
+
+`zswap.shrinker_enabled` (default `Y` on this kernel) writes compressed pages to the swap device under memory
+pressure even when the pool has room. For a cache those pages are still read and become disk reads. With the
+shrinker off zswap behaves like zram.

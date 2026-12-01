@@ -1,0 +1,134 @@
+# Results: Redis-compatible stores with data in and beyond RAM (v2)
+
+> **AI disclosure.** This benchmark was designed, run and analyzed with an AI assistant (Claude). Results were
+> spot-checked by a person, but not every number and explanation has been verified in detail, and they may contain
+> mistakes. All code and raw data are in this repository; the tables below are generated from [`data/`](data/) by
+> [`tools/report_v2.py`](tools/report_v2.py). Please open an issue if you find a problem.
+
+This is the second version of the study. The first version (older host, first protocol, single-threaded Valkey only)
+is archived in [reports/v1/RESULTS.md](reports/v1/RESULTS.md) and on the web at
+[/v1/](https://percona-lab.github.io/kv-compress-bench/v1/). The interactive version of this report is at
+**https://percona-lab.github.io/kv-compress-bench/**.
+
+## What each server was allowed to use
+
+Every result below was measured with these limits. **No server had the whole machine.**
+
+| Resource | Limit |
+|---|---|
+| Server CPUs | 6 logical CPUs (3 cores + their hyperthreads, CPUs 1-3,7-9) for every server, pinned |
+| Client CPUs | 6 logical CPUs (CPUs 0,4,5,6,10,11), shared with the OS; kvbench, 6 threads x 12 connections, one request in flight per connection (pipelined points: 8) |
+| RAM | the whole host: 31.4 GB visible on the main host, 32.1 GB on the old host; no per-server memory limit |
+| Disk | the host's second drive (data, swap file, tiered storage) |
+| Network | loopback TCP (client and server on the same host) |
+
+Threads per server inside its 6 CPUs:
+
+| Server | Threads doing the work |
+|---|---|
+| Valkey 9.2 / Redis 8.12, "1 thread" (their default) | **1 main thread** executes commands and does all network I/O: these use about 1 of the 6 CPUs |
+| Valkey 9.2 / Redis 8.12, "io-threads 6" | 1 main thread executes commands, I/O spread over 6 threads |
+| KeyDB 6.3.4 | 4 server threads (`--server-threads 4`, calibrated: 6 gave the same) |
+| Dragonfly 2.1 | 6 proactor threads |
+| Garnet 2.2.14 | .NET thread pool |
+| Kvrocks 2.17, TidesKV 0.1 | 6 workers |
+| Pika 4.0.4 | 4 network threads + 6 worker threads (calibrated) |
+| Lavik 0.3.2 | 6 shards pinned to the 6 CPUs |
+
+Thread counts for the multi-threaded Valkey, Redis, KeyDB and Pika were chosen by a calibration run on each host
+([bench/plans/v2/THREADS.md](bench/plans/v2/THREADS.md)).
+
+## Hosts
+
+| | Main host | Old host |
+|---|---|---|
+| Machine | Vultr bare metal `vbm-6c-32gb-amd` | Vultr bare metal `vbm-6c-32gb` |
+| CPU | AMD EPYC 4245P (Zen 5), 6 cores / 12 threads, boost off (3.9 GHz) | Intel Xeon E-2286G, 6 cores / 12 threads, turbo off (4.0 GHz) |
+| RAM | 32 GB installed, 31.4 GB visible (512 MiB integrated-GPU frame buffer and ~180 MiB other firmware reserved by the BIOS) | 32 GB installed, 32.1 GB visible |
+| Disks | 2 x 960 GB Samsung PM9A3 NVMe | 2 x 960 GB Intel S4610 SATA SSD |
+| OS | Ubuntu 26.04, kernel 7.0 | same |
+| Notes | the Intel RDMA driver (`irdma`, loaded for the network card) reserved 5.6 GB of RAM and is blocked | CPU security mitigations (PTI, IBRS, MDS buffer clearing) make every system call expensive |
+
+Because the main host has 0.7 GB less RAM, its middle data size is **38 GB** instead of 40 GB, so that both hosts
+have similar headroom (see [the memory cliff](#memory-headroom-cliff)).
+
+## Data and workloads
+
+* Keys: integers as decimal strings. Values: **log-normal sizes** (median 700 B, mean ~960 B, 32 B to 8 KiB) and,
+  as a comparison, **fixed 1 KiB**; both with 10% random characters (lz4 ~3.7x, zstd ~7.2x on 4 KiB pages).
+* Data sizes as Valkey memory: **20 GB** (fits in RAM), **38 GB** (40 GB on the old host: just over RAM),
+  **64 GB** (2x RAM). Key counts per size are set so that Valkey's memory matches across value-size distributions.
+* 90% GET / 10% SET. Workloads: full load with uniform, zipfian 0.99, hotspot (90% of operations on 10% of keys)
+  and normal (sd 5% of the key space) access; uniform with 8 requests in flight per connection ("pipelined", 20 GB
+  only); and a fixed 50,000 ops/s with uniform and zipfian access (latency measured from the scheduled send time).
+
+## Protocol (v2)
+
+* Each store / configuration / data set is loaded once and then measured in **two rounds, each with the workloads
+  in a different (seeded random) order**.
+* Before every point the workload runs **at its own rate** until two 30-second chunks agree within 2% on throughput
+  and within 25% (or 5 MB/s) on disk writes, so background flushing and compaction have settled (max 10 min, 30 min
+  for disk-backed stores; points that never settled are counted in the data).
+* Measured: 30 s warm-up + 120 s (full load) or 300 s (50k ops/s) per point and round.
+* After the two rounds a **correctness point**: 2 minutes of uniform access where every GET is compared with the
+  version of the last SET sent for that key (each key owned by one connection; missing keys count as failures).
+  It ran for every configuration on the main host except the fixed-size 20 GB set.
+
+### Settings that are not defaults
+
+| Component | Setting |
+|---|---|
+| Valkey, Redis, KeyDB | no persistence (`--save ""`, `--appendonly no`), `--protected-mode no` (loopback only); io-threads / server-threads as above |
+| Dragonfly | `--proactor_threads 6`, `--dbfilename ""` (no snapshots); tiered: `--tiered_prefix=/data/dragonfly/tier` |
+| Garnet | in memory: `-m 24g` (log memory); tiered: `--storage-tier --logdir /data/garnet/log`, and `-i 1g` for 57.5M keys |
+| Kvrocks | shipped `kvrocks.conf` (snappy from LSM level 2, 4 GB block cache) with `workers 6`; variant `rocksdb.compression lz4` |
+| Pika | shipped `pika.conf` with `thread-num 4`, `thread-pool-size 6` |
+| Lavik | `--threads 6 --pin-workers`, 300 GB data file |
+| TidesKV | `workers 6`, **`sync-mode none`** (its default `interval` committed at about the disk's sync rate here, ~650 SET/s); `none` acknowledges a write before it leaves process memory |
+| zram | one device, swappiness 180, `page-cluster 0`, `watermark_boost_factor 0`, `watermark_scale_factor 125`; zstd level via `algorithm_params` |
+| zswap | `zsmalloc`, `max_pool_percent 50`, swap file on the data SSD, swappiness 100, same three sysctls as zram; `shrinker_enabled` kernel default `Y` unless marked "shrinker off" |
+| disk swap | swap file on the data SSD, swappiness 60 |
+| client-side compression | kvbench `--client-compress lz4` / `zstd:3`: each value compressed before SET, decompressed after GET; disk swap as overflow (never used) |
+| Host | `vm.overcommit_memory=1`, performance governor, turbo/boost off, conntrack skipped for loopback, `irdma` blocked |
+
+## Summary
+
+__SUMMARY__
+
+## Tables
+
+__TABLES__
+
+## Notes
+
+### Garnet in-memory mode loses keys with variable-size values
+
+Garnet keeps values in an append-only log; `-m` sets how much of it stays in memory. With fixed-size values, a SET
+overwrites the record in place and the log grows slowly. With variable sizes, most SETs append a new record, the
+log fills its memory and, without `--storage-tier`, the oldest pages are dropped: in the 20 GB log-normal run
+3-34% of GETs returned "not found" for keys that were loaded and never deleted, and the correctness point failed
+(59M of 117M GETs). These results are marked invalid; with `--storage-tier` Garnet keeps all data. Garnet's
+default hash index (`-i 128m`) also overflowed at 57.5M keys (`MallocFixedPageSize<HashBucket> is full`); `-i 1g`
+fixed it.
+
+### TidesKV stalls and memory growth
+
+TidesKV (pre-1.0) is fast between stalls but stops serving for seconds at a time. Two problems were reported to
+its authors: requests left unread in socket buffers while all workers wait in `epoll_wait`
+([larderkv#2](https://github.com/EvgeniyPatlan/larderkv/issues/2)), and 2-4 s full stalls with 6-12 GB memory
+jumps during compaction (value-log index), which eventually got it OOM-killed in the fixed-size 38 GB run
+([larderkv#3](https://github.com/EvgeniyPatlan/larderkv/issues/3)). Correctness checks found no wrong data.
+
+### Memory headroom cliff
+
+With data just over RAM, a few hundred MB decide the tail latency. With 40 GB on the main host (0.7 GB less RAM
+than the old host) free memory sat at 0.2 GB instead of 0.6-1.2 GB, the kernel reclaimed memory inside Valkey's
+page faults, and p99.9 at 50k ops/s rose from 0.2 ms to 1-2 ms with zram and to seconds with zswap (whose default
+shrinker also started writing to the SSD). At 38 GB the stalls disappeared. At 2x RAM (64 GB) the kernel settles
+into a balance with more headroom and the effect does not appear. Data: `data/aborted-v2-epyc4245p-40g-partial`.
+
+### The zswap shrinker
+
+`zswap.shrinker_enabled` (default `Y` on this kernel) writes compressed pages to the swap device under memory
+pressure even when the pool has room. For a cache those pages are still read and become disk reads. With the
+shrinker off zswap behaves like zram.

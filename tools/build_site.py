@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the GitHub Pages site (docs/index.html) from data/*/results.jsonl.
+"""Build the archived v1 GitHub Pages site (docs/v1/index.html) from data/*/results.jsonl. The current page is tools/build_site_v2.py.
 The page template is tools/site_template.html; the data is embedded as JSON so the page works offline too.
 Usage: python3 tools/build_site.py"""
 import json, os
@@ -97,11 +97,11 @@ def main():
     data = rows()
     tpl = open(os.path.join(HERE, "site_template.html")).read()
     html = tpl.replace("/*__DATA__*/[]", json.dumps(data, separators=(",", ":")))
-    os.makedirs(os.path.join(ROOT, "docs"), exist_ok=True)
-    open(os.path.join(ROOT, "docs", "index.html"), "w").write(html)
-    json.dump(data, open(os.path.join(ROOT, "docs", "results.json"), "w"), indent=0)
+    os.makedirs(os.path.join(ROOT, "docs", "v1"), exist_ok=True)
+    open(os.path.join(ROOT, "docs", "v1", "index.html"), "w").write(html)
+    json.dump(data, open(os.path.join(ROOT, "docs", "v1", "results.json"), "w"), indent=0)
     open(os.path.join(ROOT, "docs", ".nojekyll"), "w").write("")
-    print(f"docs/index.html: {len(data)} result rows")
+    print(f"docs/v1/index.html: {len(data)} result rows")
 
 
 if __name__ == "__main__":
