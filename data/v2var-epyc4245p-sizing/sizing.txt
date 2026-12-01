@@ -1,0 +1,4 @@
+bytes per key: 1105.8500346666667
+v2var-epyc4245p-20g 12 groups, 18200000 keys
+v2var-epyc4245p-40g 12 groups, 34400000 keys
+v2var-epyc4245p-64g 12 groups, 57500000 keys

@@ -19,3 +19,21 @@ Note on `stores-r1` (2026-11-24): the 40 GB `kvrocks-lz4`, `kvrocks-zstd` and `l
 smoke tests and screenshots run on the benchmark host; they are superseded by `stores-r1-rerun40`.
 | `valkey-client-compress` | client-side compression (lz4, zstd -1, zstd 3), 40 GB and 64 GB, disk swap as overflow only (never used) | yes |
 | `aborted-client-compress-zram` | first attempt with zram underneath (stopped) | no |
+
+## New host (AMD EPYC 4245P, NVMe), protocol v2
+
+| Directory | What | Valid |
+|---|---|---|
+| `v2-epyc4245p-calib` | thread-count calibration | yes |
+| `v2-epyc4245p-20g` | 20 GB, all stores, fixed 1 KiB values | yes (no correctness point) |
+| `v2-epyc4245p-38g` | middle size at 38 GB (offsets the host's 0.7 GB smaller RAM), fixed 1 KiB | yes; TidesKV round 2 lost to an OOM kill |
+| `v2-epyc4245p-64g` | 64 GB, fixed 1 KiB | yes |
+| `v2var-epyc4245p-sizing` | memory per key with log-normal values | yes |
+| `v2var-epyc4245p-20g` | log-normal values, 20 GB | yes, except in-memory Garnet (lost 3-34% of keys, see `v2var-epyc4245p-20g-garnet-tiered`) |
+| `v2var-epyc4245p-20g-garnet-tiered` | Garnet with storage tiering, log-normal 20 GB | yes |
+| `v2var-epyc4245p-40g` | log-normal values, middle size (targets 38 GB despite the name) | yes |
+| `v2var-epyc4245p-64g` | log-normal values, 64 GB | yes, except tiered Garnet (crashed at load: hash index full) |
+| `investigate-tideskv`, `investigate-tideskv-oom` | TidesKV correctness check, stall and memory investigations | investigation data |
+| `aborted-v2-epyc4245p-*` | stopped runs (6 GB RAM held by the irdma driver; 40 GB partial before the 38 GB decision) | no |
+
+Correctness points (`checks.jsonl` in each directory) compare every GET with the last SET sent for that key.

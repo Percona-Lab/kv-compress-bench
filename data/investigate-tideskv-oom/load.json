@@ -1,0 +1,59 @@
+{
+  "client_compress": null,
+  "compressibility": {
+    "lz4_ratio": 3.7629428135154677,
+    "mean_value_len": 1024.0,
+    "page_bytes": 4096,
+    "pages": 512,
+    "zstd1_ratio": 7.7097208231929235,
+    "zstd3_ratio": 7.293071909971692,
+    "zstd_levels": {}
+  },
+  "data": {
+    "client_compress": "none",
+    "key_prefix": "",
+    "keys": 28300000,
+    "pool_mb": 64,
+    "seed": 1,
+    "value_random_pct": 10.0,
+    "value_size": {
+      "size": 1024,
+      "type": "fixed"
+    }
+  },
+  "dbsize": null,
+  "errors": 0,
+  "keys_loaded": 28300000,
+  "keys_per_s": 252661.77113979304,
+  "label": "",
+  "seconds": 112.007447238,
+  "server_info": {
+    "connected_clients": 2,
+    "redis_version": "7.2.0"
+  },
+  "system": {
+    "AnonPages_kb": 3915100,
+    "Cached_kb": 11399080,
+    "MemAvailable_kb": 26648488,
+    "MemFree_kb": 15589424,
+    "MemTotal_kb": 31399000,
+    "SwapFree_kb": 0,
+    "SwapTotal_kb": 0,
+    "Zswap_kb": 0,
+    "Zswapped_kb": 0,
+    "client_cpu_s": 15.058927999999998,
+    "disk_read_mb_s": 0.09160533743973229,
+    "disk_write_mb_s": 126.51494304561236,
+    "host_cpu_busy_pct": 32.82592879815626,
+    "host_cpu_iowait_pct": 0.6787601634135855,
+    "majfault_s": 0.6071024889578066,
+    "psi_mem_full_pct": 0.0,
+    "psi_mem_some_pct": 0.0,
+    "swapin_pages_s": 0.0,
+    "swapout_pages_s": 0.0,
+    "zswap_writeback_s": 0.0,
+    "zswpin_s": 0.0,
+    "zswpout_s": 0.0
+  },
+  "type": "load_summary"
+}
