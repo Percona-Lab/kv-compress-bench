@@ -70,6 +70,12 @@ have similar headroom (see [the memory cliff](#memory-headroom-cliff)).
   and within 25% (or 5 MB/s) on disk writes, so background flushing and compaction have settled (max 10 min, 30 min
   for disk-backed stores; points that never settled are counted in the data).
 * Measured: 30 s warm-up + 120 s (full load) or 300 s (50k ops/s) per point and round.
+* **Limitation found after publishing:** the steadiness rule (two chunks within 2%) could stop on a temporary
+  plateau of a slow climb, accept a noisy server whose chunks agreed by chance, and treat a server that had died
+  (0 ops/s) as steady. Results whose two rounds differ by more than 15% are marked ‡ and shown as a range; most are
+  TidesKV, Pika and Lavik on the old host's SATA SSDs, and tiered Garnet (see below). The Valkey, Redis, zram, zswap
+  and client-side compression results were not affected (rounds within 15%). The harness now requires three chunks
+  within 2% and never accepts 0 ops/s; the published data were measured with the old rule.
 * After the two rounds a **correctness point**: 2 minutes of uniform access where every GET is compared with the
   version of the last SET sent for that key (each key owned by one connection; missing keys count as failures).
   It ran for every configuration on the main host except the fixed-size 20 GB set.
@@ -111,13 +117,26 @@ log fills its memory and, without `--storage-tier`, the oldest pages are dropped
 default hash index (`-i 128m`) also overflowed at 57.5M keys (`MallocFixedPageSize<HashBucket> is full`); `-i 1g`
 fixed it.
 
+### Garnet with SSD tiering: unstable throughput (not rerun)
+
+Tiered Garnet kept all data and passed every correctness check, but its throughput depended on how long a workload
+had run and what had run before it. With the normal key distribution at 64 GB (fixed values), one round measured
+158k ops/s after the settle phase stopped on a plateau at 135k; in the other, settle ran for 16 minutes while
+throughput climbed steadily from 114k to 828k, and the round measured 872k. At 38 GB (log-normal) the same
+workload measured 201k and 694k. Our reading is that Garnet becomes fast only once the hot keys are back in its
+in-memory log (from SETs, since by default reads do not copy records back to memory), which takes many minutes and
+is undone by the next uniform workload. Its results are shown as the range of the two rounds; they should not be
+read as Garnet's steady-state performance. We did not rerun it.
+
 ### TidesKV stalls and memory growth
 
 TidesKV (pre-1.0) is fast between stalls but stops serving for seconds at a time. Two problems were reported to
 its authors: requests left unread in socket buffers while all workers wait in `epoll_wait`
 ([larderkv#2](https://github.com/EvgeniyPatlan/larderkv/issues/2)), and 2-4 s full stalls with 6-12 GB memory
 jumps during compaction (value-log index), which eventually got it OOM-killed in the fixed-size 38 GB run
-([larderkv#3](https://github.com/EvgeniyPatlan/larderkv/issues/3)). Correctness checks found no wrong data.
+([larderkv#3](https://github.com/EvgeniyPatlan/larderkv/issues/3)). In the fixed-size 20 GB run the server also
+stopped answering (0 ops/s) at the start of the second round, after about 2 hours; the cause was not recorded.
+Results from a single round are marked ¹. Correctness checks found no wrong data.
 
 ### Memory headroom cliff
 

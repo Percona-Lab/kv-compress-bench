@@ -138,7 +138,7 @@ footer { margin-top: 48px; color: var(--ink-2); font-size: 0.85rem; }
   <div id="chart"></div>
   <div class="toggle"><button class="link" type="button" data-table="chart">Show as table</button></div>
   <div class="scroll" id="chart-table" hidden></div>
-  <p class="note">Latency values are the mean of the two rounds' p99 / p99.9; hover a bar for both rounds. Throughput is the mean of the two rounds.</p>
+  <p class="note">Throughput is the mean of the two rounds; ‡ = the rounds differ by more than 15% (label shows both). ¹ = one round only (the server failed in the other). † = client CPUs &gt;90% busy, a lower bound. Latency values are the mean of the two rounds' p99 / p99.9; hover a bar for both rounds.</p>
 </div>
 
 <h2>Correctness</h2>
@@ -148,7 +148,9 @@ footer { margin-top: 48px; color: var(--ink-2); font-size: 0.85rem; }
 <h2>Notes</h2>
 <ul>
   <li><strong>Garnet in-memory mode loses keys with variable-size values.</strong> Its log keeps <code>-m</code> (here 24 GB) in memory; variable-size SETs append new records, the log fills and, without <code>--storage-tier</code>, the oldest pages are dropped: 3-34% of GETs found no value. These results are marked invalid. With tiering Garnet keeps all data; at 57.5M keys it also needed a larger index (<code>-i 1g</code>).</li>
-  <li><strong>TidesKV</strong> (pre-1.0, run with <code>sync-mode none</code>) stalls for seconds under load; two issues were reported to its authors: <a href="https://github.com/EvgeniyPatlan/larderkv/issues/2">#2</a> (requests left unread while all workers wait) and <a href="https://github.com/EvgeniyPatlan/larderkv/issues/3">#3</a> (2-4 s stalls with 6-12 GB memory jumps during compaction, eventually OOM).</li>
+  <li><strong>Garnet with SSD tiering had unstable throughput, and was not rerun.</strong> Its results depended on how long a workload had run and what ran before: the same workload measured 158k and 872k ops/s in the two rounds (64 GB, fixed values), 201k and 694k (38 GB, log-normal), as hot keys slowly returned to its in-memory log. Read its bars as ranges, not steady-state performance.</li>
+  <li><strong>Settle rule limitation.</strong> Before each point the workload ran until two 30-second chunks agreed within 2%. That rule could stop on a temporary plateau or accept a noisy server; points whose two rounds differ by more than 15% are marked ‡. Valkey, Redis, zram, zswap and client-side compression results were not affected. The harness now requires three chunks; the published data used the old rule.</li>
+  <li><strong>TidesKV</strong> (pre-1.0, run with <code>sync-mode none</code>) stalls for seconds under load and stopped answering in the fixed-size 20 GB run (one round only, marked ¹); two issues were reported to its authors: <a href="https://github.com/EvgeniyPatlan/larderkv/issues/2">#2</a> (requests left unread while all workers wait) and <a href="https://github.com/EvgeniyPatlan/larderkv/issues/3">#3</a> (2-4 s stalls with 6-12 GB memory jumps during compaction, eventually OOM).</li>
   <li><strong>Memory headroom cliff.</strong> With data just over RAM, a few hundred MB decide tail latency: at 40 GB on the main host (0.7 GB less RAM than the old one) the kernel ran out of headroom and zram / zswap tails rose to milliseconds and seconds; at 38 GB they did not. The main host's middle size is therefore 38 GB.</li>
   <li><strong>zswap's shrinker</strong> (default on) writes compressed pages to the swap device under memory pressure even when the pool has room; with it off, zswap equals zram.</li>
   <li>Full method, settings that are not defaults, and all tables: <a href="https://github.com/Percona-Lab/kv-compress-bench/blob/main/RESULTS.md">RESULTS.md</a>.</li>
@@ -195,6 +197,8 @@ function showTip(ev, r, label) {
     if (r.miss_pct) L.push(["GETs that found no value", r.miss_pct + "%"]);
     if (r.used_gb) L.push(["Valkey memory", `${r.used_gb} GB (${r.rss_gb} resident, ${r.swap_gb} swapped)`]);
     if (r.unsteady) L.push(["settle", `${r.unsteady} round(s) never steady`]);
+    if (r.unstable) L.push(["rounds", "differ by more than 15%: bar at the mean, label shows the range"]);
+    if (r.single_round) L.push(["rounds", "only one round completed; the server failed in the other"]);
     if (r.sat) L.push(["client", "client CPUs >90% busy: lower bound"]);
   }
   L.push(["threads", r.threads]);
@@ -294,11 +298,11 @@ function render() {
     let value = null, text;
     if (r.invalid) text = "invalid: " + r.invalid;
     else if (r.ops == null) text = "no result (server failed)";
-    else if (m === "ops") { value = r.ops; text = fmtK(r.ops) + " ops/s" + (r.sat ? " †" : ""); }
+    else if (m === "ops") { value = r.ops; text = (r.unstable ? `${fmtK(r.ops_min)}-${fmtK(r.ops_max)} ops/s ‡` : fmtK(r.ops) + " ops/s") + (r.single_round ? " ¹" : "") + (r.sat ? " †" : ""); }
     else if (m === "srv_us") { value = r.srv_us; text = r.srv_us != null ? r.srv_us.toFixed(1) + " µs" : "n/a"; }
     else if (m === "stall_s") { value = r.stall_s; text = `${r.stall_s} s of ${r.secs}`; }
     else if (!r.met) text = `target missed (reached ${fmtK(r.ops)} ops/s)`;
-    else { value = mean(r[m]); text = fmtUs(value); }
+    else { value = mean(r[m]); text = fmtUs(value) + (r.single_round ? " ¹" : ""); }
     return { label: r.label, fam: r.family, value, text, r };
   });
   rows.sort((a, b) => (a.value == null) - (b.value == null) || (lower ? a.value - b.value : b.value - a.value));

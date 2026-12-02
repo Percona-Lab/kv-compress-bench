@@ -34,7 +34,9 @@ def ops(r):
         return "-"
     if r.get("invalid"):
         return "invalid"
-    s = k(r["ops"])
+    s = f"{k(r['ops_min'])}-{k(r['ops_max'])} ‡" if r.get("unstable") else k(r["ops"])
+    if r.get("single_round"):
+        s += " ¹"
     if r.get("sat"):
         s += " †"
     return s
@@ -47,6 +49,8 @@ def lat(r):
         return "invalid"
     if not r["met"]:
         return "missed"
+    if r.get("single_round"):
+        return " / ".join(f"{us(a)}, {us(b)}" for a, b in zip(r["p99"], r["p999"])) + " ¹"
     return " / ".join(f"{us(a)}, {us(b)}" for a, b in zip(r["p99"], r["p999"]))
 
 
@@ -106,7 +110,9 @@ def beyond(h, vals, size):
 C1 = ["Configuration", "Threads", "Uniform", "Zipfian", "Pipelined (8)", "Uniform @ 50k ops/s: p99, p99.9 (round 1 / round 2)",
       "Server CPU µs/op", "Stall s", "Check"]
 C2 = ["Configuration", "Uniform", "Zipfian", "Hotspot", "Normal", "Uniform @ 50k ops/s: p99, p99.9 (round 1 / round 2)", "Stall s", "Check"]
-NOTE = ("Throughput in ops/s at full load (mean of two rounds); † = the client used >90% of its CPUs, so the number is a lower bound. "
+NOTE = ("Throughput in ops/s at full load (mean of two rounds); † = the client used >90% of its CPUs, so the number is a lower bound; "
+        "‡ = the two rounds differ by more than 15%, shown as the range of the two rounds instead of the mean; "
+        "¹ = only one round completed (the server failed in the other). "
         "Stall s = measured seconds (all workloads, both rounds) in which a request waited >100 ms. Check = correctness point: "
         "every GET compared with the last SET sent for that key.")
 

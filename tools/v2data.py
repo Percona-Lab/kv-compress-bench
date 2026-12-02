@@ -126,6 +126,9 @@ def rows():
                 "unsteady": sum(1 for x in runs if not x["steady"]),
                 "rss_gb": round(max(x["rss_gb"] for x in runs), 1), "swap_gb": round(max(x["swap_gb"] for x in runs), 1),
                 "used_gb": round(max(x["used_gb"] for x in runs), 1)})
+            # rounds disagree: closed loop throughput >15% apart (the mean hides it; shown as a range)
+            row["unstable"] = "closed" in wl and len(runs) > 1 and row["ops_max"] > 1.15 * row["ops_min"]
+            row["single_round"] = len(runs) < len(a["runs"])
         out.append(row)
     return out
 

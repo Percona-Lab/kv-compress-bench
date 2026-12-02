@@ -64,9 +64,9 @@ def data_args(d):
 
 def settle(out, gi, pi, g, o):
     """Protocol v2: drive the point's own workload (same key distribution, same target rate if it has one) in chunks
-    until it is steady: two consecutive chunks with throughput within settle_pct and disk writes within
-    max(settle_disk_pct, settle_disk_mb) of each other (background flushes / compactions have settled at the level
-    this workload produces). At least 2 chunks, at most settle_max seconds."""
+    until it is steady: the last settle_n (default 3) chunks have throughput within settle_pct of each other (so a
+    slow climb is not mistaken for a plateau) and disk writes within max(settle_disk_pct, settle_disk_mb); zero
+    throughput is never steady (server down). At least settle_n chunks, at most settle_max seconds."""
     chunk, pct, mx = o.get("settle_chunk", 30), o.get("settle_pct", 2.0), o.get("settle_max", 600)
     dpct, dmb = o.get("settle_disk_pct", 25.0), o.get("settle_disk_mb", 5.0)
     if mx <= 0:
@@ -75,12 +75,16 @@ def settle(out, gi, pi, g, o):
     hist = []
     t0 = time.time()
 
+    n = o.get("settle_n", 3)
+
     def steady():
-        if len(hist) < 2:
+        if len(hist) < n:
             return False
-        (a, da), (b, db) = hist[-2], hist[-1]
-        ok_ops = abs(a - b) <= pct / 100 * max(a, b)
-        ok_disk = abs(da - db) <= max(dpct / 100 * max(da, db), dmb)
+        ops, disk = [x[0] for x in hist[-n:]], [x[1] for x in hist[-n:]]
+        if min(ops) <= 0:
+            return False
+        ok_ops = max(ops) - min(ops) <= pct / 100 * max(ops)
+        ok_disk = max(disk) - min(disk) <= max(dpct / 100 * max(disk), dmb)
         return ok_ops and ok_disk
 
     while time.time() - t0 < mx:
@@ -99,6 +103,9 @@ def settle(out, gi, pi, g, o):
             log(out, f"settle chunk failed: {r.stderr[-300:]}")
             break
         if steady():
+            break
+        if hist[-1][0] <= 0:
+            log(out, "settle: zero throughput, server down?")
             break
     res = {"chunks_ops_s": [round(x[0]) for x in hist], "chunks_disk_write_mb_s": [round(x[1], 1) for x in hist],
            "seconds": round(time.time() - t0), "steady": steady()}

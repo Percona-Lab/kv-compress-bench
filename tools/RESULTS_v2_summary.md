@@ -9,8 +9,8 @@ mean of two rounds. All servers ran on the same 6 logical CPUs (see the limits a
   Dragonfly with SSD tiering.** At 38 GB: Valkey io-threads + zram 524k uniform and 0.96-1.10M with a hot set;
   tiered Dragonfly 654k uniform and 0.76-0.81M with a hot set. At 64 GB (2x RAM): Valkey io-threads + zram 241k
   uniform and 0.48-0.62M with a hot set, tiered Dragonfly 511k and 0.74-0.76M. Their p99.9 at 50k ops/s is
-  0.2-3 ms. Garnet with SSD tiering keeps all data and is fast with skewed access (0.69-0.76M at 38 GB,
-  0.54-0.68M at 64 GB) but slow with uniform access (189k and 146k).
+  0.2-3 ms. Garnet with SSD tiering keeps all data, but its throughput was not stable: the two rounds differed by
+  up to 5.5x, depending on how long the workload had run and what ran before (see the notes); it was not rerun.
 * **Single-threaded Valkey with zram lz4, or with zswap with the shrinker off, loses 19% of its in-RAM throughput at
   38 GB and 41% at 64 GB** with uniform access (216k and 156k vs 265k), much less with a hot set, with p99.9 of
   0.1-0.7 ms at 50k ops/s. zram and zswap (shrinker off) are equivalent; zstd -1 is slower than lz4. Disk swap is
@@ -25,9 +25,11 @@ mean of two rounds. All servers ran on the same 6 logical CPUs (see the limits a
   configuration (snappy). Pika and TidesKV are fast with a hot set but stall for seconds under load.
 * **Correctness:** every configuration checked on the main host passed (every GET equal to the last SET sent),
   except Garnet's in-memory mode with variable-size values, which silently dropped keys. TidesKV's fixed-size 38 GB
-  check could not run because the server had been OOM-killed.
-* **Value sizes matter:** the variable-size runs exposed Garnet's data loss, changed memory per key, and changed
-  per-value compression ratios (client-side zstd 4.9x vs 4.2x for fixed 1 KiB). Fixed-size results are kept as a
-  comparison.
-* **Hardware:** the EPYC host is 1.8-2.7x faster than the 2019 Xeon for the same configurations (5.5x for Lavik,
-  NVMe vs SATA), mostly because system calls are much cheaper without the Xeon's security mitigations.
+  check could not run because the server had been OOM-killed; it also failed during the fixed-size 20 GB run.
+* **Value sizes matter:** the variable-size runs exposed Garnet's data loss and changed memory per key and
+  compression: client-side zstd shrank the bytes sent by 4.9x (fixed 1 KiB: 4.2x), but because the same data size
+  needs more keys, Valkey's memory shrank 4.2x (fixed: 4.4x). Fixed-size results are kept as a comparison.
+* **Hardware:** the EPYC host is 1.8-2.7x faster than the 2019 Xeon for most configurations, mostly because system
+  calls are much cheaper without the Xeon's security mitigations. Where the disk does the work, NVMe vs SATA adds
+  more: Lavik 5.2-5.7x, tiered Dragonfly 3.8-5.2x, Valkey with disk swap 3.9-4.0x. TidesKV, limited by its stalls,
+  gained only 1.3-1.5x at 38/40 and 64 GB.
